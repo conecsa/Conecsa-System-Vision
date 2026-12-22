@@ -1,6 +1,6 @@
 {
   "name": "@conecsa/node-red-contrib-conecsa-system-vision",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Node-RED nodes for Conecsa System Vision: control and observe object-detection devices, directly or through a Conecsa hub",
   "keywords": [
     "node-red",
@@ -15,7 +15,7 @@
   ],
   "license": "Apache-2.0",
   "author": "Conecsa",
-  "homepage": "https://github.com/conecsa/Conecsa-System-Vision#readme",
+  "homepage": "https://github.com/conecsa/Conecsa-System-Vision/tree/main/flow/nodes/conecsa-system-vision",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/conecsa/Conecsa-System-Vision.git",

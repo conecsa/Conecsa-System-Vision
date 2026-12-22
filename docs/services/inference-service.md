@@ -89,13 +89,19 @@ the participating devices reported, and a browser upload leaves it unknown). Act
 compares the geometry with the live `TILING_MODE`/`TILING_TILE` and logs a
 warning when they disagree — a whole-frame model under grid tiling loses
 confidence inside the tiles, and a tile-trained model is blind on the whole
-letterboxed frame. The sidecar also records the model's `task` (see
+letterboxed frame. The model list carries the same finding as
+`ModelInfo.geometry_mismatch`, and the device screen writes it under the model's
+name before anyone selects it. The sidecar also records the model's `task` (see
 [Application type](#application-type)), which no threshold edit erases, and
 `metrics` (`map50_95_box`, `map50_95_mask`, `accuracy_top1`): the validation
 scores ultralytics saved in the converted checkpoint (`train_metrics`, the best
 epoch's for a training run's `best.pt`). They reach the model list as
 `ModelInfo.map50_95` / `accuracy_top1`; a prebuilt `.engine`/`.onnx` upload
 drops them, since nothing vouches for the new engine's accuracy. A
+conversion builds its engine aside and then publishes engine, class names and
+sidecar together: a failed one leaves a model of the same name as it was, and
+one that rebuilds the **active** model reloads it before the job reports done
+(during training, when the runtime is released, it loads when that ends). A
 segmentation model can carry `segment.max_instances`, the instance limit the
 operator set: it replaces both `SEGMENT_MAX_MASKS` caps while that model is
 active.
@@ -127,6 +133,15 @@ snapshot reports the ledger position (`trigger_epoch`, `latest_trigger_id`)
 and, when the request carries `after_trigger_id`, the entries resolved after
 that id (`trigger_results`). The last 64 entries are retained; only the
 newest 4 keep their frames.
+
+**Detection changes**: a poller of a latest-value view also misses whatever
+came and went between two polls. The finish stage compares every frame with
+the last filed state and, when the objects per class and area differ, adds an
+entry to a second ledger (`api/services/change_ledger.py`), read the same way
+with `after_change_id` (`change_epoch`, `latest_change_id`, `change_results`).
+An object that appears is filed with the first frame that shows it. One that
+is missing is filed only after `DETECTION_CHANGE_HOLD_MS` (100 ms), so a
+detector that loses an object for a frame does not report it twice.
 
 **Offline detection buffer (store-and-forward)**: the hub's snapshot poll
 (every second) doubles as a hub-is-online heartbeat. Only pulls that arrive

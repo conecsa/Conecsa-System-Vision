@@ -126,4 +126,7 @@ class ModelInfo:
     # conversion, as fractions; None when the model has no recorded score.
     map50_95: Optional[float] = None
     accuracy_top1: Optional[float] = None
+    # How the recorded training geometry disagrees with TILING_* (a
+    # ``model_settings_service.MISMATCH_*`` code), None when it does not.
+    geometry_mismatch: Optional[str] = None
 

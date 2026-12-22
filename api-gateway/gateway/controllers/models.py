@@ -33,13 +33,16 @@ logger = logging.getLogger(__name__)
 def _model_dict(m) -> dict:
     """Serialize a ModelInfo message (a producer without tasks means ``detect``).
 
-    ``map50_95`` / ``accuracy_top1`` are ``None`` when the model records no score.
+    ``map50_95`` / ``accuracy_top1`` are ``None`` when the model records no score,
+    ``geometry_mismatch`` when its training geometry matches the device's tiling
+    (or is unknown).
     """
     return {"name": m.name, "size": m.size, "modified": m.modified, "is_active": m.is_active,
             "has_weights": m.has_weights, "task": m.task or "detect",
             "map50_95": round(m.map50_95, 4) if m.HasField("map50_95") else None,
             "accuracy_top1": (round(m.accuracy_top1, 4) if m.HasField("accuracy_top1")
-                              else None)}
+                              else None),
+            "geometry_mismatch": m.geometry_mismatch or None}
 
 
 @api_bp.route('/api/v1/models', methods=['GET'])

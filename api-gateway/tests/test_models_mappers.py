@@ -76,7 +76,12 @@ class TestModelDict:
         assert _model_dict(self._model()) == {
             "name": "m.engine", "size": 10, "modified": 1.5, "is_active": True,
             "has_weights": False, "task": "detect", "map50_95": None, "accuracy_top1": None,
+            "geometry_mismatch": None,
         }
+
+    def test_relays_a_geometry_mismatch(self):
+        d = _model_dict(self._model(geometry_mismatch="frames_on_grid"))
+        assert d["geometry_mismatch"] == "frames_on_grid"
 
     def test_relays_recorded_scores_rounded(self):
         # The proto fields are float32: 0.62 arrives as 0.6200000047...

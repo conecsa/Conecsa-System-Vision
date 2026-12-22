@@ -7,9 +7,15 @@
 /*
  * Conecsa industrial theme for the Node-RED editor.
  * Kept as plain CSS so the palette can be maintained with the app theme.
+ *
+ * The editor has a dark scheme of its own, on by default when the operating
+ * system is in dark mode (since Node-RED 5.0.12). It sets the same variables
+ * under html.nr-theme-dark, which beats a plain :root, so both are named here:
+ * the editor looks the same whatever the system or the user's choice.
  */
 
-:root {
+:root,
+html.nr-theme-dark {
   --conecsa-bg: #0b1117;
   --conecsa-panel: #121a23;
   --conecsa-panel-raised: #17212c;
@@ -230,6 +236,21 @@
   --red-ui-group-default-stroke: var(--conecsa-border-strong);
   --red-ui-group-default-stroke-opacity: 1;
   --red-ui-group-default-label-color: var(--conecsa-text);
+
+  --red-ui-header-button-background: var(--conecsa-control);
+  --red-ui-header-button-background-hover: var(--conecsa-hover);
+  --red-ui-header-button-border: var(--conecsa-border);
+  --red-ui-deploy-button-border-color: var(--conecsa-border);
+  --red-ui-workspace-button-background-selected: var(--conecsa-panel-raised);
+  --red-ui-workspace-button-border-selected: var(--conecsa-border-strong);
+  --red-ui-workspace-button-border-selected-inverse: var(--conecsa-border-strong);
+  --red-ui-clipboard-textarea-background: var(--conecsa-control);
+  --red-ui-scrollbar-handle-background: #3a4d5f;
+  --red-ui-grip-color: var(--conecsa-border-strong);
+  --red-ui-tab-icon-color: var(--conecsa-cyan);
+  --red-ui-spinner-color: var(--conecsa-cyan);
+  --red-ui-tourGuide-border: var(--conecsa-cyan);
+  --red-ui-tourGuide-heading-color: var(--conecsa-cyan);
 
   accent-color: var(--conecsa-cyan);
   color-scheme: dark;

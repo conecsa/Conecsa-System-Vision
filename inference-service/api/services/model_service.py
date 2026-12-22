@@ -18,7 +18,7 @@ from ..model_paths import ALLOWED_MODEL_EXTENSIONS, validate_model_filename
 from ..models.detection_models import ModelInfo
 from ..runtime_management import RuntimeFactory
 from .errors import GPU_HOLDER_CONVERSION, GPU_HOLDER_DETECTION, GpuBusy, PreconditionFailed
-from .model_settings_service import ModelSettingsService
+from .model_settings_service import ModelSettingsService, geometry_mismatch_code
 
 logger = logging.getLogger(__name__)
 
@@ -257,8 +257,10 @@ class ModelService:
         The body replaces ``engine_filename`` and its sidecars on disk. It
         runs under ``_op_lock``, and when that model is the active one it is
         reloaded before the lock is released: the running strategy would
-        otherwise keep the previous gallery and names while a class rename
-        already wrote to the new files. ``job_id`` is the conversion job
+        otherwise keep the previous engine (or gallery) and names while a
+        class rename already wrote to the new files. While training holds the
+        GPU nothing is loaded: no runtime is left to be stale, and the resume
+        or start that ends the handover reads the new files. ``job_id`` is the conversion job
         publishing it: only that job is exempt from the reload's conversion
         check, so another build still running refuses it.
 
@@ -269,6 +271,10 @@ class ModelService:
         with self._op_lock:
             yield
             if engine_filename != self.current_model or self._detection_service is None:
+                return
+            if self._runtime_released:
+                logger.info(f"'{engine_filename}' was rebuilt while training holds the GPU; "
+                            "it loads when the handover ends")
                 return
             success, result, _was_running = self.activate_model(engine_filename,
                                                                 own_conversion=job_id)
@@ -398,6 +404,7 @@ class ModelService:
                         task=task,
                         map50_95=map50_95,
                         accuracy_top1=accuracy_top1,
+                        geometry_mismatch=self._geometry_mismatch(file_path, task),
                     ))
                 except Exception as ex:
                     logger.warning(f"Error reading model file {filename}: {ex}")
@@ -457,6 +464,22 @@ class ModelService:
         owned = self._job_owned_names()
         stem = os.path.splitext(filename)[0]
         return filename in owned or f"{stem}.engine" in owned
+
+    def _geometry_mismatch(self, model_path: str, task: str) -> Optional[str]:
+        """How the model's training geometry disagrees with the live tiling.
+
+        Only the tasks that run on tiles (detect, segment) can disagree.
+        """
+        geometry = ModelSettingsService.training_geometry(
+            self.settings_file_for_model(model_path))
+        if geometry is None:
+            return None
+        # Lazy, as in ModelSettingsService: model_manager pulls in cv2.
+        from ..model_manager import TILED_TASKS, tiling_mode_from_env, tiling_tile_from_env
+
+        if task not in TILED_TASKS:
+            return None
+        return geometry_mismatch_code(geometry, tiling_mode_from_env(), tiling_tile_from_env())
 
     def model_file_path(self, model_name: str) -> str:
         """

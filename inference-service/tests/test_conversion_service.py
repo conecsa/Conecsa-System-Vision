@@ -335,3 +335,60 @@ class TestRunJobTask:
         job = _run_inline(monkeypatch, tmp_path, onnx=True, task="detect", onnx_shapes=None)
         assert job.status == ConversionStatus.DONE, job.error
         assert _sidecar(tmp_path) == {"task": "detect"}
+
+
+class TestRunJobPublication:
+    """An engine is built aside and published as one lifecycle operation."""
+
+    @staticmethod
+    def _names(tmp_path):
+        return (tmp_path / "Teste.txt").read_text().split()
+
+    def test_the_engine_is_built_beside_the_one_it_replaces(self, monkeypatch, tmp_path):
+        built = []
+        job = _run_inline(monkeypatch, tmp_path, built=built)
+        assert job.status == ConversionStatus.DONE, job.error
+        assert built == [str(tmp_path / "Teste.engine.tmp")]
+        assert (tmp_path / "Teste.engine").exists()
+        assert not (tmp_path / "Teste.engine.tmp").exists()
+
+    def test_every_file_changes_inside_the_guard(self, monkeypatch, tmp_path):
+        import contextlib
+
+        import api.services.conversion_service as cs
+        (tmp_path / "Teste.engine").write_bytes(b"old")
+        (tmp_path / "Teste.txt").write_text("old")
+        seen = []
+
+        @contextlib.contextmanager
+        def guard(name, job_id=None):
+            seen.append((name, (tmp_path / "Teste.engine").read_bytes(),
+                         self._names(tmp_path)))
+            yield
+            seen.append((name, (tmp_path / "Teste.engine").read_bytes(),
+                         self._names(tmp_path)))
+
+        init = ConversionService.__init__
+
+        def guarded(svc, *args, **kwargs):
+            init(svc, *args, **kwargs)
+            svc.attach_publication_guard(guard)
+
+        monkeypatch.setattr(ConversionService, "__init__", guarded)
+        job = _run_inline(monkeypatch, tmp_path, exported=cs.ConverterOutput(
+            ["cap", "bottle"], "detect", [[1, 300, 6]]))
+        assert job.status == ConversionStatus.DONE, job.error
+        assert seen == [("Teste.engine", b"old", ["old"]),
+                        ("Teste.engine", b"", ["cap", "bottle"])]
+
+    def test_a_failed_build_leaves_the_previous_model_whole(self, monkeypatch, tmp_path):
+        # Regression: the new names were saved before the engine was built.
+        import api.services.conversion_service as cs
+        (tmp_path / "Teste.engine").write_bytes(b"old")
+        (tmp_path / "Teste.txt").write_text("old")
+        job = _run_inline(monkeypatch, tmp_path, engine_ok=False,
+                          exported=cs.ConverterOutput(["cap"], "detect", [[1, 300, 6]]))
+        assert job.status == ConversionStatus.FAILED
+        assert (tmp_path / "Teste.engine").read_bytes() == b"old"
+        assert self._names(tmp_path) == ["old"]
+        assert not (tmp_path / "Teste.engine.tmp").exists()

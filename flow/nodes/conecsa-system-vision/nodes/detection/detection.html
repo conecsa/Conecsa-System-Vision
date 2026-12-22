@@ -121,8 +121,15 @@
   <dl class="message-properties">
     <dt>mode <span class="property-type">string</span></dt>
     <dd>
-      <code>interval</code> — polls at a fixed time interval.<br />
-      <code>on-change</code> — polls internally and emits only when values change.
+      <code>interval</code> — polls at a fixed time interval and sends what is
+      detected at that instant; an object that comes and goes between two polls
+      is not reported. Do not drive an actuator from this mode.<br />
+      <code>on-change</code> — sends one message each time the objects per class
+      and area change, while at least one is detected. The device keeps every
+      change until the node reads it (about three times a second), so an object
+      that crosses the picture faster than that still gets its message, and so
+      do two equal objects in a row. On a device that does not report
+      <code>change_results</code> only what is seen at each poll counts.
     </dd>
     <dt>interval <span class="property-type">number</span></dt>
     <dd>Polling interval in seconds (only used in <code>interval</code> mode).</dd>

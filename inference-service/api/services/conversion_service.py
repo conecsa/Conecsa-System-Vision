@@ -299,6 +299,10 @@ def _remove_file_safe(path: str) -> None:
 
 _TERMINAL = frozenset({ConversionStatus.DONE, ConversionStatus.FAILED})
 
+# Appended to the engine's path while a job builds it (as the face gallery
+# builder does with its own files).
+_STAGING_SUFFIX = ".tmp"
+
 # Finished jobs that stay available to ``get_job``: enough for a client that
 # polls the job it started, or reconnects after a while. The service runs for
 # months, so the history must not grow with it.
@@ -323,7 +327,7 @@ class ConversionService:
     # ── Public API ──
 
     def attach_publication_guard(self, guard) -> None:
-        """Inject ``ModelService.publication``: a face gallery is published
+        """Inject ``ModelService.publication``: every job publishes its model
         inside it, so a rebuild of the active model is reloaded before the job
         reports done."""
         self._publication_guard = guard
@@ -561,6 +565,11 @@ class ConversionService:
             return
         imgsz = job.imgsz
         metrics: Dict[str, float] = {}
+        class_names: List[str] = []
+        # Built beside the engine it replaces, which may be the running one,
+        # under a name ``list_models`` does not show.
+        staged_engine = f"{job.engine_path}{_STAGING_SUFFIX}"
+        engine_filename = os.path.basename(job.engine_path)
 
         try:
             # ── Step 1 (PT path only): .pt → .onnx ────────────────────
@@ -580,62 +589,35 @@ class ConversionService:
                 discovered = _discovered_task(exported.task, exported.output_shapes)
                 self._check_declared_task(job, discovered)
                 class_names = exported.class_names
-                if class_names:
-                    from api.repositories.class_labels_repository import ClassLabelsRepository
-                    from api.services.model_service import ModelService
-                    classes_path = ModelService.classes_file_for_model(job.engine_path)
-                    ClassLabelsRepository(classes_path).save_labels(class_names)
-                    logger.info(
-                        f"Auto-saved {len(class_names)} class labels to {classes_path}: {class_names}"
-                    )
-                    self._publish_event(
-                        "classes_changed",
-                        ["classes"],
-                        data={
-                            "model": os.path.basename(job.engine_path),
-                            "count": len(class_names),
-                        },
-                    )
                 self._set_status(job_id, ConversionStatus.CONVERTING_TO_ONNX,
                                  progress=40, message="ONNX export complete. Building TensorRT engine…")
-                tmp_files = [job.onnx_path]
                 engine_progress = 45
             else:
                 discovered = _discovered_task(None, _inspect_onnx(job.onnx_path))
                 self._check_declared_task(job, discovered)
-                tmp_files = [job.onnx_path]
                 engine_progress = 10
 
             # ── Step 2: .onnx → .engine ───────────────────────────────
             self._set_status(job_id, ConversionStatus.CONVERTING_TO_ENGINE,
                              progress=engine_progress,
                              message="Building TensorRT .engine (this may take several minutes)…")
-            _build_engine_from_onnx(job.onnx_path, job.engine_path)
+            _build_engine_from_onnx(job.onnx_path, staged_engine)
 
-            # Record the export size, the training geometry, the task and the
-            # checkpoint's validation scores next to the engine (the settings
-            # file is otherwise created on first activation, which is also
-            # where geometry and task are checked). The scores are always
-            # replaced: an engine rebuilt from a .pt without them, or from an
-            # .onnx, must not keep the previous engine's.
-            task = job.task or discovered
-            from api.services.model_service import ModelService
-            from api.services.model_settings_service import ModelSettingsService
-            settings_path = ModelService.settings_file_for_model(job.engine_path)
-            if imgsz is not None or task or metrics or os.path.exists(settings_path):
-                ModelSettingsService.record_training(
-                    settings_path, imgsz, job.train_geometry, task=task, metrics=metrics)
+            # ── Step 3: publish ───────────────────────────────────────
+            # As one lifecycle operation: when this model is the active one
+            # the guard reloads it, so "done" below means live. Only now, so a
+            # failed build leaves a model of the same name as it was.
+            with self._publication_guard(engine_filename, job_id):
+                self._publish_engine(job, staged_engine, class_names, imgsz,
+                                     job.task or discovered, metrics)
+            _remove_file_safe(job.onnx_path)
 
-            # ── Keep the checkpoint, drop the intermediates ────────────
-            # The .pt becomes the model's weights sidecar (fine-tune base /
-            # labeling assistant for the training-service); it must not stay
-            # beside the engine, where list_models would show it as a model.
-            if imgsz is not None and job.pt_path:
-                _keep_weights_sidecar(job.pt_path, job.engine_path)
-            for path in tmp_files:
-                _remove_file_safe(path)
-
-            engine_filename = os.path.basename(job.engine_path)
+            if class_names:
+                self._publish_event(
+                    "classes_changed",
+                    ["classes"],
+                    data={"model": engine_filename, "count": len(class_names)},
+                )
             self._set_status(job_id, ConversionStatus.DONE, progress=100,
                              message=f"Conversion complete. Engine saved as '{engine_filename}'.",
                              engine_filename=engine_filename)
@@ -652,9 +634,46 @@ class ConversionService:
                              message="Conversion failed.", error=str(exc))
             # A failed job must not leave intermediates behind: orphaned
             # .pt/.onnx files reappear in list_models as phantom entries.
-            for path in (job.pt_path, job.onnx_path):
+            for path in (job.pt_path, job.onnx_path, staged_engine):
                 if path:
                     _remove_file_safe(path)
+
+    @staticmethod
+    def _publish_engine(job: ConversionJob, staged_engine: str, class_names: List[str],
+                        imgsz: Optional[int], task: Optional[str],
+                        metrics: Dict[str, float]) -> None:
+        """Move a built engine and what belongs to it into the model's place.
+
+        The engine goes first: it is the step that can still refuse, and
+        nothing else has changed by then.
+        """
+        from api.repositories.class_labels_repository import ClassLabelsRepository
+        from api.services.model_service import ModelService
+        from api.services.model_settings_service import ModelSettingsService
+
+        os.replace(staged_engine, job.engine_path)
+        if class_names:
+            classes_path = ModelService.classes_file_for_model(job.engine_path)
+            ClassLabelsRepository(classes_path).save_labels(class_names)
+            logger.info(f"Auto-saved {len(class_names)} class labels to {classes_path}: "
+                        f"{class_names}")
+
+        # Record the export size, the training geometry, the task and the
+        # checkpoint's validation scores next to the engine (the settings
+        # file is otherwise created on first activation, which is also
+        # where geometry and task are checked). The scores are always
+        # replaced: an engine rebuilt from a .pt without them, or from an
+        # .onnx, must not keep the previous engine's.
+        settings_path = ModelService.settings_file_for_model(job.engine_path)
+        if imgsz is not None or task or metrics or os.path.exists(settings_path):
+            ModelSettingsService.record_training(
+                settings_path, imgsz, job.train_geometry, task=task, metrics=metrics)
+
+        # The .pt becomes the model's weights sidecar (fine-tune base /
+        # labeling assistant for the training-service); it must not stay
+        # beside the engine, where list_models would show it as a model.
+        if imgsz is not None and job.pt_path:
+            _keep_weights_sidecar(job.pt_path, job.engine_path)
 
     def _run_face_job(self, job_id: str) -> None:
         """Worker thread of a face gallery build (see ``face_gallery_builder``)."""

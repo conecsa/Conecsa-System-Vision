@@ -426,6 +426,8 @@ FIXTURES = os.path.join(os.path.dirname(__file__), "fixtures")
 def _fixture_cert(name):
     path = os.path.join(FIXTURES, name)
     if not os.path.exists(path):
+        if os.environ.get("REQUIRE_ENROLL_FIXTURES"):  # CI generates them first
+            pytest.fail(f"{name} was not generated")
         pytest.skip(f"{name} is not generated (run scripts/init.sh where the hub CA builds)")
     with open(path, "rb") as f:
         return x509.load_pem_x509_certificate(f.read())

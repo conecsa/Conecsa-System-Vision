@@ -69,6 +69,22 @@ class TestListModels:
         names = [m.name for m in ModelService(Config(), str(tmp_path)).list_models()]
         assert names == ["yard.ENGINE"]
 
+    @pytest.mark.parametrize("task,geometry,mode,expected", [
+        ("detect", "frames", "grid", "frames_on_grid"),
+        ("segment", "tiles:auto", "off", "tiles_on_whole_frame"),
+        ("detect", "tiles:auto", "grid", None),
+        ("classify", "frames", "grid", None),  # never runs on tiles
+    ])
+    def test_lists_a_geometry_mismatch(self, tmp_path, monkeypatch, task, geometry, mode,
+                                       expected):
+        monkeypatch.setenv("TILING_MODE", mode)
+        monkeypatch.delenv("TILING_TILE", raising=False)
+        (tmp_path / "m.engine").write_bytes(b"x")
+        (tmp_path / "m.settings.json").write_text(json.dumps(
+            {"task": task, "training": {"geometry": geometry}}))
+        [info] = ModelService(Config(), str(tmp_path)).list_models()
+        assert info.geometry_mismatch == expected
+
     def test_lists_the_recorded_scores(self, tmp_path):
         (tmp_path / "seg.engine").write_bytes(b"x")
         (tmp_path / "seg.settings.json").write_text(json.dumps(

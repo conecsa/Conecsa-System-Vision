@@ -145,7 +145,6 @@ pub fn Configuration(
         set_overlay_progress.set(model_conversion::ramp_progress(
             status.elapsed_secs.unwrap_or(0.0),
             status.progress,
-            95.0,
         ));
         if active.as_deref() == Some(status.job_id.as_str()) {
             return; // already attached; the update above is all that was needed
@@ -161,8 +160,7 @@ pub fn Configuration(
                     initial_elapsed_secs: status.elapsed_secs.unwrap_or(0.0),
                     original_filename: status.original_filename,
                     timeout_secs: 660.0,
-                    progress_cap: 95.0,
-                    locale,
+                    i18n,
                 },
                 active_job_id,
                 set_active_job_id,
@@ -199,8 +197,7 @@ pub fn Configuration(
                     initial_elapsed_secs: pc.elapsed_secs,
                     original_filename: pc.filename,
                     timeout_secs: 660.0,
-                    progress_cap: 95.0,
-                    locale,
+                    i18n,
                 },
                 active_job_id,
                 set_active_job_id,

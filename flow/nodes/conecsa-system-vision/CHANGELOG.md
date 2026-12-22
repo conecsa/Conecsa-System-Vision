@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.3.0 — unreleased
+
+- **detection**: `on-change` mode no longer misses objects that cross the
+  picture quickly. The node asked the device three times a second what was
+  detected at that instant, so an object that came and went between two polls
+  appeared on the screen and never in the flow, and two equal objects in a row
+  could count as one. The device now files every change of the objects per
+  class and area, and the node reads them with a cursor: one message per
+  change, in order, each with its own `result_seq`, `change_id` and frame. A
+  flow can therefore receive several messages from one poll where it used to
+  receive one or none. `interval` mode still samples and is not meant to drive
+  an actuator (devices from this release on; older ones behave as before).
+
 ## 1.2.0 — 2026-12-22
 
 - **system-status**: interval readings stop with the node. The first reading

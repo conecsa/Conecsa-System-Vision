@@ -78,6 +78,10 @@ def parse_metrics(value) -> Dict[str, float]:
 
 GEOMETRY_FRAMES = "frames"
 GEOMETRY_TILES_AUTO = "tiles:auto"
+# How a recorded geometry can disagree with TILING_* (``geometry_mismatch_code``).
+MISMATCH_FRAMES_ON_GRID = "frames_on_grid"
+MISMATCH_TILES_ON_WHOLE_FRAME = "tiles_on_whole_frame"
+MISMATCH_TILE_SIZE = "tile_size"
 
 
 def parse_train_geometry(value) -> Optional[str]:
@@ -93,31 +97,43 @@ def parse_train_geometry(value) -> Optional[str]:
     return None
 
 
-def geometry_mismatch(train_geometry: Optional[str], tiling_mode: str,
-                      tiling_tile: Optional[int]) -> Optional[str]:
-    """Why ``train_geometry`` disagrees with the live tiling knobs, or ``None``.
+def geometry_mismatch_code(train_geometry: Optional[str], tiling_mode: str,
+                           tiling_tile: Optional[int]) -> Optional[str]:
+    """How ``train_geometry`` disagrees with the live tiling knobs, or ``None``.
 
-    ``tiling_tile`` is ``None`` for the ``auto`` tile (the frame's short
-    side), which is what ``tiles:auto`` models were trained with.
+    One of the ``MISMATCH_*`` codes, which are part of the API contract
+    (``ModelInfo.geometry_mismatch``). ``tiling_tile`` is ``None`` for the
+    ``auto`` tile (the frame's short side), which is what ``tiles:auto``
+    models were trained with.
     """
     geometry = parse_train_geometry(train_geometry)
     if geometry is None:
         return None
     if geometry == GEOMETRY_FRAMES:
-        if tiling_mode == "grid":
-            return ("trained on whole frames but TILING_MODE=grid slices every frame "
-                    "into tiles the model has not seen at that scale; set TILING_MODE=off "
-                    "or retrain it with TRAIN_TILE=auto")
-        return None
-    trained = geometry.split(":", 1)[1]
+        return MISMATCH_FRAMES_ON_GRID if tiling_mode == "grid" else None
     if tiling_mode != "grid":
+        return MISMATCH_TILES_ON_WHOLE_FRAME
+    live = "auto" if tiling_tile is None else str(tiling_tile)
+    return MISMATCH_TILE_SIZE if live != geometry.split(":", 1)[1] else None
+
+
+def geometry_mismatch(train_geometry: Optional[str], tiling_mode: str,
+                      tiling_tile: Optional[int]) -> Optional[str]:
+    """:func:`geometry_mismatch_code` as a sentence for the log, with the remedy."""
+    code = geometry_mismatch_code(train_geometry, tiling_mode, tiling_tile)
+    if code is None:
+        return None
+    if code == MISMATCH_FRAMES_ON_GRID:
+        return ("trained on whole frames but TILING_MODE=grid slices every frame "
+                "into tiles the model has not seen at that scale; set TILING_MODE=off "
+                "or retrain it with TRAIN_TILE=auto")
+    trained = (parse_train_geometry(train_geometry) or "").split(":", 1)[-1]
+    if code == MISMATCH_TILES_ON_WHOLE_FRAME:
         return (f"trained on {trained} tiles but TILING_MODE=off runs the whole "
                 "letterboxed frame; set TILING_MODE=grid")
     live = "auto" if tiling_tile is None else str(tiling_tile)
-    if live != trained:
-        return (f"trained on {trained} tiles but TILING_TILE={live}; align TILING_TILE "
-                "with the TRAIN_TILE the model was trained with")
-    return None
+    return (f"trained on {trained} tiles but TILING_TILE={live}; align TILING_TILE "
+            "with the TRAIN_TILE the model was trained with")
 
 
 class ModelSettingsService:

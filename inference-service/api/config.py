@@ -123,6 +123,9 @@ class Config:
         # polling). Ring-buffer caps: whichever limit is hit first evicts the
         # oldest records. The threshold is how long without a hub snapshot
         # pull before the device considers the hub offline.
+        # An object must be gone this long before its disappearance counts as
+        # a change (see services/change_ledger.py).
+        self.DETECTION_CHANGE_HOLD_MS = _env_float("DETECTION_CHANGE_HOLD_MS", 100.0)
         self.DETECTION_BUFFER_MAX_RECORDS = int(
             os.environ.get("DETECTION_BUFFER_MAX_RECORDS", default=5000))
         self.DETECTION_BUFFER_MAX_BYTES = int(

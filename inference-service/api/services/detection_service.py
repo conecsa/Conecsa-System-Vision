@@ -21,6 +21,7 @@ from ..postprocess.base import Postprocessor, PostprocessResult
 from ..postprocess.classify import probabilities_output
 from ..postprocess.contract import ContractError, check, check_probabilities
 from ..utils import load_class_labels
+from .change_ledger import DEFAULT_HOLD_S, ChangeLedger, breakdown
 from .detection_area_service import DetectionAreaService
 from .detection_buffer import signature as buffer_signature
 from .errors import NO_APPLICATION_MESSAGE, PreconditionFailed
@@ -119,6 +120,9 @@ class DetectionService:
         # One correlated result per trigger (enable call or GPIO rising edge);
         # shared with the GPIO gate and the pipeline.
         self.triggers: TriggerLedger = TriggerLedger()
+        # Every change of what is detected, for readers that poll.
+        self.changes: ChangeLedger = ChangeLedger(
+            hold_s=getattr(config, "DETECTION_CHANGE_HOLD_MS", 1000 * DEFAULT_HOLD_S) / 1000.0)
         self._detection_count: int = 0
         self._count_lock: Lock = Lock()
         self.last_detection_result: Optional[DetectionResult] = None
@@ -699,7 +703,8 @@ class DetectionService:
 
     def detections_snapshot(self, include_frame: bool = True,
                             include_raw_frame: bool = False,
-                            after_trigger_id: Optional[int] = None) -> dict:
+                            after_trigger_id: Optional[int] = None,
+                            after_change_id: Optional[int] = None) -> dict:
         """Build the latest-detections snapshot.
 
         Owns the business logic for `/api/v1/detections/snapshot` and the gRPC
@@ -718,7 +723,19 @@ class DetectionService:
         the snapshot also carries ``trigger_results``: one entry per trigger
         resolved after that id, each with the result of the frame admitted
         for it — the latest-value fields above cannot answer a trigger.
+
+        ``change_epoch``/``latest_change_id`` describe the change ledger (see
+        :mod:`api.services.change_ledger`). With ``after_change_id`` the
+        snapshot also carries ``change_results``: one entry per change of the
+        objects per class and area filed after that id, so a poller misses no
+        object however briefly it was in the picture.
         """
+        # Both reads of the change ledger come first. Its position is then
+        # never ahead of the result below, and the triggers read after it
+        # include every one answered by a frame that is also a change.
+        latest_change = self.changes.latest_id()
+        change_entries = (self.changes.results(after_change_id)
+                          if after_change_id is not None else None)
         result = self.last_detection_result
         meta = self._snapshot_meta()
 
@@ -740,6 +757,15 @@ class DetectionService:
         # Whether the offline buffer's newest record is this very state: the
         # hub records the live snapshot unless the drain will deliver it.
         snapshot["backlog_holds_latest"] = self._backlog_holds(snapshot, result)
+
+        snapshot["change_epoch"] = self.changes.epoch
+        snapshot["latest_change_id"] = latest_change
+        if change_entries is not None:
+            snapshot["change_results"] = [
+                {"change_id": entry["change_id"], **entry["snapshot"],
+                 "frame": (_encode_frame_b64(entry["processed"])
+                           if include_frame and entry["processed"] is not None else None)}
+                for entry in change_entries]
 
         ledger = self._trigger_ledger()
         if ledger is not None:
@@ -790,6 +816,23 @@ class DetectionService:
         if polygons_truncated:
             body["polygons_truncated"] = True
         return body
+
+    # ── Changes ────────────────────────────────────────────────────────────────
+
+    def observe_change(self, result: DetectionResult) -> None:
+        """File ``result`` in the change ledger when it differs from the last.
+
+        Called by the pipeline's finish stage for every frame, after the
+        frame's triggers were resolved.
+        """
+        try:
+            self.changes.observe(
+                breakdown(self._snapshot_items(result, with_polygons=False)[0]),
+                self._model_name(),
+                lambda: {**self._result_body(result), **self._snapshot_meta()},
+                result.processed_image)
+        except Exception:  # noqa: BLE001 - never take down the pipeline
+            logger.exception("Detection change could not be recorded")
 
     # ── Trigger results ────────────────────────────────────────────────────────
 

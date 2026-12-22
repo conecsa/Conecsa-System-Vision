@@ -530,6 +530,12 @@ class ProcessingPipelineService:
     def _ledger(self):
         return getattr(self._detection, "triggers", None)
 
+    def _observe_change(self, result: Any) -> None:
+        """File the finished frame in the change ledger (none on a bare fake)."""
+        observe = getattr(self._detection, "observe_change", None)
+        if observe is not None:
+            observe(result)
+
     def _trigger_mark(self) -> int:
         ledger = self._ledger()
         return ledger.mark() if ledger is not None else 0
@@ -630,8 +636,11 @@ class ProcessingPipelineService:
 
                 # Drop frames a faster infer lane has already superseded (out-of-order
                 # completion): no stats/GPIO churn, no wasted postprocess/encode.
+                # Compared with the newest picture, not the last sequence shown:
+                # a closed trigger gate repeats an older picture in later turns,
+                # and the frame a short pulse let through must still answer it.
                 with self._publish_lock:
-                    if seq <= self._last_published_seq:
+                    if seq <= self._frozen_seq:
                         continue
                 t_finish = time.monotonic()
 
@@ -651,6 +660,7 @@ class ProcessingPipelineService:
                     if triggers:
                         self._detection.resolve_triggers(triggers, result)
                         triggers = ()
+                    self._observe_change(result)
                     out = result.processed_image
                     num = result.num_detections
                     # Detection counts objects; classification counts class

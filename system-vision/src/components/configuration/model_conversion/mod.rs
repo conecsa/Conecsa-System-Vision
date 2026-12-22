@@ -41,10 +41,15 @@ pub struct ConversionPollConfig {
     pub original_filename: String,
     /// Seconds after which the overlay stops promising an imminent finish.
     pub timeout_secs: f64,
-    /// Maximum value (0–100) the time-based progress bar can reach while polling.
-    pub progress_cap: f64,
-    /// Locale captured by the caller (untracked) for the user-facing messages.
-    pub locale: Locale,
+    /// Read for each message, not once: the poll outlives a language change,
+    /// and `?lang=` is only applied after the first render.
+    pub i18n: leptos_i18n::I18nContext<Locale>,
+}
+
+impl ConversionPollConfig {
+    fn locale(&self) -> Locale {
+        self.i18n.get_locale_untracked()
+    }
 }
 
 /// Consecutive poll failures tolerated before the overlay gives up, so a flaky
@@ -56,23 +61,31 @@ const MAX_POLL_FAILURES: u32 = 5;
 /// Detection) forever.
 const GIVE_UP_MULTIPLIER: f64 = 3.0;
 
-/// Seconds the ramp takes to travel the full bar. The backend reports only
-/// coarse milestones (5 / 40 / 45 / 100) and emits nothing at all during the
-/// TensorRT build, so the bar interpolates between them.
-const RAMP_FULL_SCALE_SECS: f64 = 420.0;
+/// Time constant of the bar. The backend reports only coarse milestones
+/// (5 / 40 / 45 / 100) and emits nothing at all during the TensorRT build, which
+/// takes about ten minutes on the device, so the bar moves on from the last one
+/// by itself, slower and slower: after this many seconds it has covered 63% of
+/// the way to [`RAMP_CAP`].
+const RAMP_TIME_CONSTANT_SECS: f64 = 400.0;
+
+/// What the bar approaches while the job runs; only a finished job passes it.
+const RAMP_CAP: f64 = 95.0;
 
 /// Whether a backend status string means the job is over.
 pub(crate) fn is_terminal(status: &str) -> bool {
     matches!(status, "done" | "failed")
 }
 
-/// Bar value: the backend's real progress, smoothed by a time ramp so the long
-/// opaque TensorRT build still looks alive. `elapsed` must be a single-clock
-/// duration — never `Date::now() - started_at`, which mixes the browser's clock
-/// with the device's.
-pub(crate) fn ramp_progress(elapsed: f64, server_progress: u8, cap: f64) -> u8 {
-    let ramp = ((elapsed / RAMP_FULL_SCALE_SECS) * 100.0).clamp(0.0, cap.clamp(0.0, 100.0));
-    (ramp as u8).max(server_progress.min(100))
+/// Bar value: the backend's last milestone plus a share of what is left up to
+/// [`RAMP_CAP`] that grows with time. It starts at the milestone and never
+/// reaches the cap, so the long opaque TensorRT build does not look stuck at
+/// either end. `elapsed` must be a single-clock duration — never
+/// `Date::now() - started_at`, which mixes the browser's clock with the
+/// device's.
+pub(crate) fn ramp_progress(elapsed: f64, server_progress: u8) -> u8 {
+    let milestone = f64::from(server_progress.min(100));
+    let share = 1.0 - (-elapsed.max(0.0) / RAMP_TIME_CONSTANT_SECS).exp();
+    (milestone + (RAMP_CAP - milestone).max(0.0) * share) as u8
 }
 
 /// Claim the right to finish `job_id`, clearing the overlay. Returns true for
@@ -91,11 +104,38 @@ pub(crate) fn claim_finished(
     true
 }
 
-/// Overlay text for a job: the backend's own step message, falling back to a
-/// generic line while the job is still queued and has not produced one.
+/// Step messages of the inference-service, as it writes them: the start of each
+/// text, which is what [`overlay_message`] recognises.
+const MSG_ONNX: &str = "Converting .pt to ONNX";
+const MSG_ONNX_DONE: &str = "ONNX export complete";
+const MSG_ENGINE: &str = "Building TensorRT .engine";
+const MSG_FACE_PHOTOS: &str = "Reading the enrollment photos";
+const MSG_FACE_ENGINES: &str = "Building the face engines";
+const MSG_FACE_ENROLL: &str = "Enrolling photo ";
+
+/// The two numbers of "Enrolling photo 3 of 20…".
+fn enroll_counts(message: &str) -> Option<(u32, u32)> {
+    let (current, total) = message.strip_prefix(MSG_FACE_ENROLL)?.split_once(" of ")?;
+    let total = total.trim_end_matches(|c: char| !c.is_ascii_digit());
+    Some((current.parse().ok()?, total.parse().ok()?))
+}
+
+/// Overlay text for a job: the backend's step message in the user's language,
+/// falling back to a generic line while the job is still queued and has not
+/// produced one. A step this version does not know is shown as received.
 pub(crate) fn overlay_message(message: &str, filename: &str, locale: Locale) -> String {
     if message.is_empty() {
         td_string!(locale, models::converting_to_engine, name = filename.to_string())
+    } else if message.starts_with(MSG_ONNX) {
+        td_string!(locale, models::step_onnx).to_string()
+    } else if message.starts_with(MSG_ONNX_DONE) || message.starts_with(MSG_ENGINE) {
+        td_string!(locale, models::step_engine).to_string()
+    } else if message.starts_with(MSG_FACE_PHOTOS) {
+        td_string!(locale, models::step_face_photos).to_string()
+    } else if message.starts_with(MSG_FACE_ENGINES) {
+        td_string!(locale, models::step_face_engines).to_string()
+    } else if let Some((current, total)) = enroll_counts(message) {
+        td_string!(locale, models::step_face_enroll, current = current, total = total)
     } else {
         message.to_string()
     }
@@ -186,7 +226,7 @@ pub async fn poll_conversion_job(
                         apply_terminal_status(
                             &status,
                             &cfg.original_filename,
-                            cfg.locale,
+                            cfg.locale(),
                             set_success_msg,
                             set_error_msg,
                             set_models,
@@ -199,12 +239,12 @@ pub async fn poll_conversion_job(
 
                 // Prefer the device's own age whenever it sends one.
                 let elapsed = status.elapsed_secs.unwrap_or(elapsed);
-                set_overlay_progress.set(ramp_progress(elapsed, status.progress, cfg.progress_cap));
+                set_overlay_progress.set(ramp_progress(elapsed, status.progress));
 
                 if elapsed > cfg.timeout_secs * GIVE_UP_MULTIPLIER {
                     if claim_finished(&cfg.job_id, active_job_id, set_active_job_id) {
                         set_error_msg.set(td_string!(
-                            cfg.locale,
+                            cfg.locale(),
                             models::conversion_gave_up,
                             minutes = format!(
                                 "{}",
@@ -222,7 +262,7 @@ pub async fn poll_conversion_job(
                     if !warned_slow {
                         warned_slow = true;
                         set_overlay_message.set(td_string!(
-                            cfg.locale,
+                            cfg.locale(),
                             models::conversion_taking_longer,
                             minutes = timeout_label.clone()
                         ));
@@ -231,7 +271,7 @@ pub async fn poll_conversion_job(
                     set_overlay_message.set(overlay_message(
                         &status.message,
                         &cfg.original_filename,
-                        cfg.locale,
+                        cfg.locale(),
                     ));
                 }
             }
@@ -246,7 +286,7 @@ pub async fn poll_conversion_job(
                 if failures >= MAX_POLL_FAILURES {
                     set_active_job_id.set(None);
                     set_error_msg.set(td_string!(
-                        cfg.locale,
+                        cfg.locale(),
                         models::failed_to_poll_conversion,
                         err = e
                     ));

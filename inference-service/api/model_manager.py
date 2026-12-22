@@ -286,7 +286,7 @@ def center_crop_square(image_bgr, size: int) -> np.ndarray:
 
 
 #: Tasks whose models run on ``TILING_MODE=grid`` tiles.
-_TILED_TASKS = ("detect", "segment")
+TILED_TASKS = ("detect", "segment")
 
 
 class ModelManager:
@@ -516,7 +516,7 @@ class ModelManager:
         Only tasks that locate objects are tiled; a classification model
         always sees the whole frame.
         """
-        return self._tiling_mode == "grid" and self._task in _TILED_TASKS
+        return self._tiling_mode == "grid" and self._task in TILED_TASKS
 
     def preprocess_tiles(self, image_original, regions=None):
         """Preprocess a frame into one or more model inputs.

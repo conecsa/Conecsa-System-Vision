@@ -210,6 +210,119 @@ describe("detection node — polling lifecycle", () => {
   }, 8000);
 });
 
+describe("detection node — changes between polls", () => {
+  let gw;
+
+  beforeEach((done) => { helper.startServer(done); });
+  afterEach(async () => {
+    await helper.unload();
+    await new Promise((r) => helper.stopServer(r));
+    if (gw) await gw.close();
+    gw = null;
+  });
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const empty = { total: 0, detections: [] };
+  const cap = { total: 1, detections: [{ class_name: "cap", area: null }] };
+
+  // A device with a change ledger: `see()` finishes a frame that changed the
+  // breakdown, the way the inference service files it.
+  function mockDevice() {
+    const state = { epoch: "c1", seq: 1, changes: [], latest: 0, body: empty, extra: {} };
+    const see = (body) => {
+      state.seq += 1;
+      state.latest += 1;
+      state.body = body;
+      state.changes.push({ change_id: state.latest, model: "m", result_seq: state.seq, frame: null, ...body });
+      return state.seq;
+    };
+    const routes = {
+      "GET /api/v1/detections/snapshot": (req, res) => {
+        const after = new URL(req.url, "http://x").searchParams.get("after_change");
+        const body = { model: "m", result_seq: state.seq, ...state.body, ...state.extra, change_epoch: state.epoch, latest_change_id: state.latest };
+        if (after !== null) body.change_results = state.changes.filter((c) => c.change_id > Number(after));
+        res.end(JSON.stringify(body));
+      },
+    };
+    return { state, see, routes };
+  }
+
+  async function load(extra) {
+    const flow = [
+      { id: "n1", type: "conecsa-detection", inferenceUrl: gw.url, mode: "on-change", includeFrame: false, deviceId: "cam-7", ...extra, wires: [["n2"]] },
+      { id: "n2", type: "helper" },
+    ];
+    await helper.load(detectionNode, flow);
+    const received = [];
+    helper.getNode("n2").on("input", (msg) => received.push(msg.payload));
+    await sleep(1400); // the start-up poll and one more
+    return received;
+  }
+
+  it("emits an object that came and went between two polls", async () => {
+    const device = mockDevice();
+    gw = await startMockGateway(device.routes);
+    const received = await load();
+    const seq = device.see(cap);
+    device.see(empty);
+    await sleep(800);
+    expect(received).toHaveLength(1);
+    expect(received[0].result_seq).toBe(seq);
+    expect(received[0].detections[0].class_name).toBe("cap");
+    expect(received[0].device_id).toBe("cam-7");
+    expect(received[0].change_results).toBeUndefined();
+  }, 8000);
+
+  it("emits two equal objects in a row as two messages, in order", async () => {
+    const device = mockDevice();
+    gw = await startMockGateway(device.routes);
+    const received = await load();
+    const first = device.see(cap);
+    device.see(empty);
+    const second = device.see(cap);
+    await sleep(800);
+    expect(received.map((p) => p.result_seq)).toEqual([first, second]);
+  }, 8000);
+
+  it("emits what is already in the picture once, and nothing older", async () => {
+    const device = mockDevice();
+    device.see(cap);
+    device.see(empty);
+    const now = device.see(cap);
+    gw = await startMockGateway(device.routes);
+    const received = await load();
+    await sleep(700);
+    expect(received.map((p) => p.result_seq)).toEqual([now]);
+  }, 8000);
+
+  it("reads everything again after the inference service restarts", async () => {
+    const device = mockDevice();
+    for (let i = 0; i < 5; i += 1) device.see(empty);
+    gw = await startMockGateway(device.routes);
+    const received = await load();
+    Object.assign(device.state, { epoch: "c2", seq: 0, latest: 0, changes: [] });
+    const seq = device.see(cap);
+    device.see(empty);
+    await sleep(1000);
+    expect(received.map((p) => p.result_seq)).toEqual([seq]);
+  }, 8000);
+
+  it("does not repeat a trigger's frame that is also a change", async () => {
+    const device = mockDevice();
+    Object.assign(device.state.extra, { trigger_epoch: "e1", latest_trigger_id: 0 });
+    gw = await startMockGateway(device.routes);
+    const received = await load({ emitOnTrigger: true });
+    const seq = device.see(cap);
+    Object.assign(device.state.extra, {
+      latest_trigger_id: 1,
+      trigger_results: [{ trigger_id: 1, trigger_source: "gpio", trigger_status: "ok", model: "m", result_seq: seq, ...cap }],
+    });
+    await sleep(800);
+    expect(received).toHaveLength(1);
+    expect(received[0].trigger_id).toBe(1);
+  }, 8000);
+});
+
 describe("detection node — emit on trigger", () => {
   let gw;
 

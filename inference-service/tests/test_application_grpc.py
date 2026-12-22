@@ -217,6 +217,17 @@ class TestModelRpcs:
         assert not by_name["new.engine"].HasField("accuracy_top1")
         assert not by_name["old.engine"].HasField("map50_95")
 
+    def test_list_models_carries_a_geometry_mismatch(self, app, monkeypatch):
+        monkeypatch.setenv("TILING_MODE", "grid")
+        for name, geometry in (("whole", "frames"), ("tiled", "tiles:auto")):
+            (app.dir / f"{name}.engine").write_bytes(b"x")
+            (app.dir / f"{name}.settings.json").write_text(
+                json.dumps({"task": "detect", "training": {"geometry": geometry}}))
+        ml = ig.ModelControlServicer(app).ListModels(pb.Empty(), FakeContext())
+        by_name = {m.name: m for m in ml.models}
+        assert by_name["whole.engine"].geometry_mismatch == "frames_on_grid"
+        assert not by_name["tiled.engine"].HasField("geometry_mismatch")
+
     def test_a_model_being_converted_lists_with_its_declared_task(self, app):
         # Regression: before the sidecar exists it listed as "detect".
         (app.dir / "seg.pt").write_bytes(b"x")

@@ -304,6 +304,8 @@ class DetectionControlServicer(pb_grpc.DetectionControlServicer):
         snap = self._det.detections_snapshot(
             bool(request.include_frame), bool(request.include_raw_frame),
             after_trigger_id=after,
+            after_change_id=(request.after_change_id
+                             if request.HasField("after_change_id") else None),
         )
         return pb.SnapshotResponse(json=json.dumps(snap))
 
@@ -399,6 +401,9 @@ class ModelControlServicer(pb_grpc.ModelControlServicer):
                 value = getattr(m, name, None)
                 if value is not None:
                     setattr(info, name, float(value))
+            mismatch = getattr(m, "geometry_mismatch", None)
+            if mismatch:
+                info.geometry_mismatch = mismatch
             out.append(info)
         return pb.ModelList(models=out)
 

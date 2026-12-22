@@ -189,6 +189,18 @@ class TestPipelineCorrelation:
         assert _wait_until(lambda: det.resolved == [((trigger,), 2)])
         assert rig.pipeline.inflight == 0
 
+    def test_every_finished_frame_reaches_the_change_ledger(self, rig):
+        # After the frame's triggers: a reader that sees the change must also
+        # find the trigger it answered.
+        det = rig.detection
+        seen = []
+        det.observe_change = lambda result: seen.append((result.seq, len(det.resolved)))
+        det.triggers.open("trigger")
+        for seq in (1, 2):
+            rig.consumer.push(seq)
+            assert _wait_until(lambda n=seq: len(seen) == n)
+        assert seen == [(1, 1), (2, 1)]
+
     def test_a_stale_frame_hands_the_trigger_to_the_next_frame(self, rig):
         det = rig.detection
         det.release.clear()
@@ -202,6 +214,42 @@ class TestPipelineCorrelation:
         rig.consumer.push(2)
         assert _wait_until(lambda: bool(det.resolved))
         assert det.resolved[0][0] == (trigger,)
+
+    def test_a_pulse_shorter_than_the_inference_is_answered(self, rig, monkeypatch):
+        # Regression: the closed gate repeated the last picture in the turns
+        # after the frame still in inference, which was then dropped as late.
+        det = rig.detection
+        rig.consumer.push(1)
+        assert _wait_until(lambda: len(rig.ring.published) == 1)
+
+        det.release.clear()
+        det.infer_started.clear()
+        trigger = det.triggers.open("gpio")
+        rig.consumer.push(2)
+        assert det.infer_started.wait(3.0)
+        monkeypatch.setattr(rig.pipeline._gpio, "should_process_frame", lambda: False)
+        rig.consumer.push(3)
+        assert _wait_until(lambda: len(rig.ring.published) == 2)
+
+        det.release.set()
+        assert _wait_until(lambda: det.resolved == [((trigger,), 2)])
+        assert _wait_until(lambda: rig.pipeline._frozen_seq == 2)
+        # Its picture missed its turn and is what the closed gate repeats next.
+        assert len(rig.ring.published) == 2
+        assert rig.pipeline.inflight == 0
+
+    def test_a_frame_older_than_the_newest_picture_is_still_dropped(self, rig):
+        det = rig.detection
+        det.release.clear()
+        trigger = det.triggers.open("gpio")
+        rig.consumer.push(1)
+        assert det.infer_started.wait(3.0)
+        rig.pipeline._publish(b"newer", 5)  # a faster lane finished first
+        det.release.set()
+        assert _wait_until(lambda: rig.pipeline.inflight == 0)
+        assert det.finished == 0 and det.resolved == []
+        rig.consumer.push(6)
+        assert _wait_until(lambda: det.resolved == [((trigger,), 1)])
 
     def test_frames_without_a_trigger_resolve_nothing(self, rig):
         rig.consumer.push(1)

@@ -92,6 +92,7 @@ the code (what applies when the variable is unset); where the production
 | `OMP_NUM_THREADS` | `1` (image) | — | OpenMP thread count for any library built with OpenMP; `1` for the same reason as `OPENBLAS_NUM_THREADS` |
 | `CUDA_VISIBLE_DEVICES` | `0` | — | GPU visible to CUDA |
 | `HUB_OFFLINE_THRESHOLD_SEC` | `5.0` | — | Seconds without a hub snapshot poll before the device considers the hub offline and starts buffering detections |
+| `DETECTION_CHANGE_HOLD_MS` | `100` | — | How long an object must be gone before its disappearance counts as a change for the Flow detection node (*on-change*). Shorter gaps are taken for the detector losing the object for a frame; two equal objects closer together than this count as one |
 | `DETECTION_BUFFER_MAX_RECORDS` | `5000` | — | Offline detection buffer cap (records); oldest evicted first |
 | `DETECTION_BUFFER_MAX_BYTES` | `1073741824` (1 GB) | — | Offline detection buffer cap (bytes); whichever cap hits first evicts |
 | `DETECTION_BUFFER_SAMPLE_SEC` | `1.0` | — | While the hub is offline, frames are compared for a change at this interval (the hub's poll cadence), so a flickering detection set writes at most one record per interval |

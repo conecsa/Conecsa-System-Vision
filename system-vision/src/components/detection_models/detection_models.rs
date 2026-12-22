@@ -44,7 +44,6 @@ pub fn DetectionModels(
     // On mount, recover any in-progress conversion that was running before a page
     // refresh. The app event stream normally gets here first; this covers the
     // case where the conversion started before this tab opened.
-    let mount_locale = i18n.get_locale_untracked();
     spawn_local(async move {
         let jobs = match api::list_active_conversions().await {
             Ok(resp) => resp.jobs,
@@ -69,9 +68,9 @@ pub fn DetectionModels(
         set_overlay_message.set(overlay_message(
             &job.message,
             &job.original_filename,
-            mount_locale,
+            i18n.get_locale_untracked(),
         ));
-        set_overlay_progress.set(ramp_progress(elapsed, job.progress, 95.0));
+        set_overlay_progress.set(ramp_progress(elapsed, job.progress));
 
         poll_conversion_job(
             ConversionPollConfig {
@@ -79,8 +78,7 @@ pub fn DetectionModels(
                 initial_elapsed_secs: elapsed,
                 original_filename: job.original_filename,
                 timeout_secs: 660.0,
-                progress_cap: 95.0,
-                locale: mount_locale,
+                i18n,
             },
             active_job_id,
             set_active_job_id,
@@ -199,8 +197,7 @@ pub fn DetectionModels(
                                             initial_elapsed_secs,
                                             original_filename: file_name,
                                             timeout_secs: 600.0,
-                                            progress_cap: 90.0,
-                                            locale,
+                                            i18n,
                                         },
                                         active_job_id,
                                         set_active_job_id,

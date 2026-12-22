@@ -288,6 +288,23 @@ pub struct ModelInfo {
     /// Validation top-1 accuracy (0..1) of a classify model; `None` otherwise.
     #[serde(default)]
     pub accuracy_top1: Option<f64>,
+    /// How the model's training geometry disagrees with the device's tiling
+    /// settings (see [`GeometryMismatch`]); `None` when it does not, or when
+    /// sent by older firmware.
+    #[serde(default)]
+    pub geometry_mismatch: Option<String>,
+}
+
+/// A model trained on other image geometry than the device feeds it: it runs,
+/// with worse detections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeometryMismatch {
+    /// Trained on whole frames; the device slices them into tiles.
+    FramesOnGrid,
+    /// Trained on tiles; the device runs the whole frame.
+    TilesOnWholeFrame,
+    /// Trained on tiles of another size.
+    TileSize,
 }
 
 /// Which validation score a model list row shows.
@@ -307,6 +324,17 @@ impl ModelInfo {
             (None, None) => return None,
         };
         (value.is_finite() && (0.0..=1.0).contains(&value)).then_some((kind, value * 100.0))
+    }
+
+    /// The geometry warning the row shows; an unknown code (newer firmware)
+    /// shows none.
+    pub fn geometry_warning(&self) -> Option<GeometryMismatch> {
+        match self.geometry_mismatch.as_deref()? {
+            "frames_on_grid" => Some(GeometryMismatch::FramesOnGrid),
+            "tiles_on_whole_frame" => Some(GeometryMismatch::TilesOnWholeFrame),
+            "tile_size" => Some(GeometryMismatch::TileSize),
+            _ => None,
+        }
     }
 
     /// A `.faces` enrolment package: listed while its gallery builds (and

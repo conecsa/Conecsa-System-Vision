@@ -10,6 +10,7 @@ import pytest
 from api.services.model_settings_service import (
     ModelSettingsService,
     geometry_mismatch,
+    geometry_mismatch_code,
     parse_metrics,
     parse_train_geometry,
 )
@@ -359,6 +360,18 @@ class TestGeometryMismatch:
     def test_tile_side_disagreement(self):
         assert "TILING_TILE=auto" in (geometry_mismatch("tiles:720", "grid", None) or "")
         assert "TILING_TILE=640" in (geometry_mismatch("tiles:auto", "grid", 640) or "")
+
+    @pytest.mark.parametrize("trained,mode,tile,code", [
+        ("frames", "grid", None, "frames_on_grid"),
+        ("tiles:auto", "off", None, "tiles_on_whole_frame"),
+        ("tiles:720", "grid", None, "tile_size"),
+        ("tiles:auto", "grid", 640, "tile_size"),
+        ("frames", "off", None, None),
+        ("tiles:auto", "grid", None, None),
+        ("bogus", "grid", None, None),
+    ])
+    def test_codes_of_the_api_contract(self, trained, mode, tile, code):
+        assert geometry_mismatch_code(trained, mode, tile) == code
 
     def test_switch_model_logs_the_mismatch(self, config, tmp_path, monkeypatch, caplog):
         monkeypatch.delenv("TILING_MODE", raising=False)  # grid by default

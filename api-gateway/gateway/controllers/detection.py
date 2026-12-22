@@ -406,11 +406,14 @@ def get_detections_snapshot():
     hub_pull = not passive and _hub_verified()
     # ``after_trigger=<id>`` adds ``trigger_results``: the correlated result of
     # every trigger resolved after that id (the reader's cursor).
-    after_trigger = None
-    if "after_trigger" in request.args:
-        after_trigger = request.args.get("after_trigger", type=int)
-        if after_trigger is None or after_trigger < 0:
-            return _json_error('"after_trigger" must be an integer >= 0', 400)
+    # ``after_change=<id>`` adds ``change_results`` the same way: every change
+    # of the detected objects filed after that id.
+    cursors = {}
+    for name in ("after_trigger", "after_change"):
+        if name in request.args:
+            cursors[name] = request.args.get(name, type=int)
+            if cursors[name] is None or cursors[name] < 0:
+                return _json_error(f'"{name}" must be an integer >= 0', 400)
     try:
         # proto3 bool default is false; set it explicitly to match HTTP default-true.
         # The hub's clock rides its status poll, not this request: say whether
@@ -420,8 +423,10 @@ def get_detections_snapshot():
             include_frame=include_frame, include_raw_frame=include_raw,
             hub_pull=hub_pull,
             clock_synced=hub_pull and clock.hub_clock_agreed())
-        if after_trigger is not None:
-            req.after_trigger_id = after_trigger
+        if "after_trigger" in cursors:
+            req.after_trigger_id = cursors["after_trigger"]
+        if "after_change" in cursors:
+            req.after_change_id = cursors["after_change"]
         r = clients.detection.Snapshot(req)
     except grpc.RpcError as exc:
         return _grpc_error(exc)

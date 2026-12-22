@@ -12,7 +12,13 @@ api-gateway owns all HTTP/SSE/MJPEG — there is no Flask here.
 import logging
 import sys
 
-from api.composition import Application
+# Before the service modules: some of them log while they are imported or wired.
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+)
+
+from api.composition import Application  # noqa: E402
 
 logger = logging.getLogger(__name__)
 

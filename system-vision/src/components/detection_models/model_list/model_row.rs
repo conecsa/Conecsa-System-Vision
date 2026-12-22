@@ -4,7 +4,7 @@
 
 use crate::app::{format_size, ModelInfo};
 use crate::i18n::*;
-use crate::models::ModelScore;
+use crate::models::{GeometryMismatch, ModelScore};
 use leptos::prelude::*;
 
 use wasm_bindgen::JsCast;
@@ -37,6 +37,17 @@ pub(super) fn ModelRow(
         };
         view! { " · " {label} {format!(" {pct:.1}%")} }
     });
+    // Written out rather than in a tooltip, which a touch screen never shows.
+    let geometry_warning = model.geometry_warning().map(|mismatch| {
+        let text = match mismatch {
+            GeometryMismatch::FramesOnGrid => t!(i18n, models::geometry_frames_on_grid).into_any(),
+            GeometryMismatch::TilesOnWholeFrame => {
+                t!(i18n, models::geometry_tiles_on_whole_frame).into_any()
+            }
+            GeometryMismatch::TileSize => t!(i18n, models::geometry_tile_size).into_any(),
+        };
+        view! { <span class="ui-help ui-help-warning">{text}</span> }
+    });
 
     view! {
         <div
@@ -65,9 +76,10 @@ pub(super) fn ModelRow(
                 }
             }
         >
-            <div class="flex flex-col gap-1">
+            <div class="flex flex-col gap-1 min-w-0">
                 <span class="ui-value text-sm">{model.name.clone()}</span>
                 <span class="ui-help">{format_size(model.size)}{score}</span>
+                {geometry_warning}
             </div>
             {if model.is_active {
                 view! {

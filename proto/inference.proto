@@ -124,6 +124,11 @@ message SnapshotRequest {
   // another request and its step can be skipped or fail — so the offline
   // buffer records a clock sync anchor only for a pull that carries this.
   bool clock_synced = 5;
+  // When set, the snapshot also carries `change_results`: one entry per change
+  // of the detected objects (per class and area) filed after this id (0 =
+  // everything still retained), so a poller misses no object however briefly
+  // it was in the picture. A reader keeps the last `change_id` as its cursor.
+  optional uint64 after_change_id = 6;
 }
 message SnapshotResponse {
   string json = 1;                 // full snapshot JSON (DetectionService owns the schema); gateway relays verbatim
@@ -201,6 +206,14 @@ message ModelInfo {
   // Validation top-1 accuracy (0..1) of a classify model's checkpoint; unset
   // for the other tasks and when unrecorded, like map50_95.
   optional float accuracy_top1 = 9;
+  // How the geometry the model was trained on disagrees with the device's
+  // live tiling settings; unset when they agree, when the geometry is
+  // unrecorded, and for the tasks that never run on tiles (classify, face).
+  //   "frames_on_grid"       trained on whole frames, TILING_MODE=grid
+  //   "tiles_on_whole_frame" trained on tiles, TILING_MODE=off
+  //   "tile_size"            trained on another tile side than TILING_TILE
+  // The model still runs, with worse detections.
+  optional string geometry_mismatch = 10;
 }
 message ModelList { repeated ModelInfo models = 1; }
 

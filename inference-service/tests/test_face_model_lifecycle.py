@@ -254,6 +254,39 @@ def test_publishing_another_model_leaves_the_running_one_alone(active, tmp_path)
     assert active._detection_service.calls == []
 
 
+def test_nothing_is_loaded_while_training_holds_the_gpu(active):
+    """The resume that ends the handover reads the published files."""
+    active.hold_for_training()
+    with active.publication("staff.engine"):
+        pass
+    assert active._detection_service.calls == []
+
+
+def test_a_converted_model_is_reloaded_when_it_is_the_active_one(
+        active, tmp_path, monkeypatch):
+    """Regression: a ``.pt`` converted again under the running model's name
+    left the old engine running."""
+    import api.services.conversion_service as cs
+    monkeypatch.setattr(cs, "_convert_pt_to_onnx",
+                        lambda pt, onnx, imgsz, from_checkpoint=False:
+                        cs.ConverterOutput(["cap"], "detect", [[1, 300, 6]]))
+    monkeypatch.setattr(cs, "_build_engine_from_onnx",
+                        lambda onnx, engine: open(engine, "wb").close())
+    # Real jobs, run inline and counted as active while they publish.
+    run_job = cs.ConversionService._run_job
+    monkeypatch.setattr(cs.ConversionService, "_run_job", lambda self, job_id: None)
+    conversions = cs.ConversionService()
+    conversions.attach_publication_guard(active.publication)
+    active.attach_conversion_service(conversions)
+    for name in ("visitors.pt", "staff.pt"):
+        (tmp_path / name).write_bytes(b"pt")
+        job = conversions.start_pt_conversion(str(tmp_path / name), name, str(tmp_path))
+        run_job(conversions, job.job_id)
+        assert job.status == cs.ConversionStatus.DONE, job.error
+        expected = ["stop", "initialize", "start"] if name == "staff.pt" else []
+        assert active._detection_service.calls == expected
+
+
 def test_a_publication_that_fails_reloads_nothing(active):
     with pytest.raises(OSError):
         with active.publication("staff.engine"):

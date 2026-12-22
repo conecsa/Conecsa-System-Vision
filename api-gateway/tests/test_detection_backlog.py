@@ -125,9 +125,18 @@ class TestSnapshotHubHeartbeat:
         client.get("/api/v1/detections/snapshot?after_trigger=41")
         assert stub.snapshot_requests[-1].after_trigger_id == 41
 
-    def test_a_malformed_trigger_cursor_is_rejected(self, client, stub):
+    def test_the_change_cursor_is_relayed_only_when_given(self, client, stub):
+        client.get("/api/v1/detections/snapshot?after_trigger=3")
+        assert not stub.snapshot_requests[-1].HasField("after_change_id")
+        client.get("/api/v1/detections/snapshot?after_change=0")
+        assert stub.snapshot_requests[-1].HasField("after_change_id")
+        client.get("/api/v1/detections/snapshot?after_change=41")
+        assert stub.snapshot_requests[-1].after_change_id == 41
+
+    @pytest.mark.parametrize("cursor", ["after_trigger", "after_change"])
+    def test_a_malformed_cursor_is_rejected(self, client, stub, cursor):
         for bad in ("abc", "-1"):
-            resp = client.get(f"/api/v1/detections/snapshot?after_trigger={bad}")
+            resp = client.get(f"/api/v1/detections/snapshot?{cursor}={bad}")
             assert resp.status_code == 400
         assert stub.snapshot_requests == []
 

@@ -15,6 +15,7 @@ fn only_a_faces_package_is_an_enrollment_package() {
         task: "face".into(),
         map50_95: None,
         accuracy_top1: None,
+        geometry_mismatch: None,
     };
     assert!(model("staff.faces").is_enrollment_package());
     assert!(model("staff.FACES").is_enrollment_package());
@@ -126,6 +127,7 @@ fn model_info_round_trip() {
         task: "detect".into(),
         map50_95: Some(0.62),
         accuracy_top1: None,
+        geometry_mismatch: None,
     };
     let back: ModelInfo = serde_json::from_str(&serde_json::to_string(&info).unwrap()).unwrap();
     assert_eq!(back.name, "weights.engine");
@@ -157,6 +159,25 @@ fn model_score_is_the_recorded_metric_as_a_percentage() {
     assert!((pct - 90.0).abs() < 1e-9);
     assert_eq!(parse(&format!(r#"{{{base}, "map50_95": 1.5}}"#)), None);
     assert_eq!(parse(&format!(r#"{{{base}, "map50_95": null}}"#)), None);
+}
+
+#[wasm_bindgen_test]
+fn only_a_known_geometry_mismatch_is_shown() {
+    let parse = |field: &str| {
+        let json = format!(
+            r#"{{"name": "m.engine", "size": 1, "modified": 0.0, "is_active": false{field}}}"#
+        );
+        serde_json::from_str::<ModelInfo>(&json).unwrap().geometry_warning()
+    };
+    assert_eq!(parse(r#", "geometry_mismatch": "frames_on_grid""#), Some(GeometryMismatch::FramesOnGrid));
+    assert_eq!(
+        parse(r#", "geometry_mismatch": "tiles_on_whole_frame""#),
+        Some(GeometryMismatch::TilesOnWholeFrame)
+    );
+    assert_eq!(parse(r#", "geometry_mismatch": "tile_size""#), Some(GeometryMismatch::TileSize));
+    assert_eq!(parse(r#", "geometry_mismatch": "something_new""#), None);
+    assert_eq!(parse(r#", "geometry_mismatch": null"#), None);
+    assert_eq!(parse(""), None);
 }
 
 #[wasm_bindgen_test]

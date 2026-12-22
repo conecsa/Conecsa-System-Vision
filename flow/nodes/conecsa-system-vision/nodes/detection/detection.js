@@ -5,6 +5,9 @@
 /**
  * @file detection node — per-class breakdown of the active detections.
  *   `on-change` or interval mode; can include the processed frame as base64.
+ *   In `on-change` mode it reads every change the device filed since the last
+ *   poll (the snapshot's `change_results`), so an object that is in the
+ *   picture for less than a poll still yields its message.
  *   With "emit on trigger" it also emits the inference the device correlated
  *   with each trigger — the camera trigger being enabled or the GPIO trigger
  *   input going high — whatever the breakdown: exactly one outcome per
@@ -45,6 +48,16 @@ module.exports = function (RED) {
     let timer = null;
     let startTimer = null;
     let lastSignature = null;
+    // On-change state on a device that keeps a change ledger: the last change
+    // consumed, sent as `after_change` with every poll. Ids restart with the
+    // device's inference service; `changeEpoch` tells when. Without a ledger
+    // the node compares the snapshots it happens to see (`lastSignature`).
+    let changeEpoch;
+    let changeCursor = 0;
+    // Frames already emitted, by `result_seq`: the snapshot this node started
+    // from, and trigger results whose frame is also a change.
+    let startSeq = 0;
+    const triggerSeqs = new Set();
     // One snapshot request at a time, cancelled when the node closes: a slow
     // device must not stack polls, and a response that arrives after the node
     // was removed or redeployed must neither emit nor touch the badge.
@@ -114,6 +127,9 @@ module.exports = function (RED) {
       if (node.emitOnTrigger && triggerEpoch !== undefined) {
         path += `&after_trigger=${triggerCursor}`;
       }
+      if (node.mode === "on-change" && changeEpoch !== undefined) {
+        path += `&after_change=${changeCursor}`;
+      }
       const eventsAtStart = triggerEvents;
 
       inFlight = request(node.target, "GET", path, null, (err, body) => {
@@ -142,6 +158,11 @@ module.exports = function (RED) {
           return;
         }
 
+        if (node.mode === "on-change" && consumeChanges(body, triggered)) {
+          return;
+        }
+        delete body.change_results;
+
         if (node.mode === "on-change") {
           const signature = buildSignature(body);
           if (signature === lastSignature) {
@@ -167,6 +188,52 @@ module.exports = function (RED) {
 
         emit(body);
       }, { timeoutMs: REQUEST_TIMEOUT_MS });
+    }
+
+    // Emit the changes carried by a snapshot and advance the cursor. Returns
+    // false when the snapshot itself is to be handled: on a device without a
+    // change ledger, and on the first contact with one.
+    function consumeChanges(body, triggered) {
+      const epoch = body.change_epoch;
+      if (epoch === undefined) {
+        return false;
+      }
+      if (epoch !== changeEpoch) {
+        const first = changeEpoch === undefined;
+        changeEpoch = epoch;
+        triggerSeqs.clear();
+        if (first) {
+          // Start from the present: the current state, then what follows it.
+          changeCursor = body.latest_change_id || 0;
+          startSeq = body.result_seq || 0;
+          return false;
+        }
+        // The inference service restarted: all it holds is new to this node.
+        changeCursor = 0;
+        startSeq = 0;
+        return true;
+      }
+
+      const changes = Array.isArray(body.change_results) ? body.change_results : [];
+      for (const change of changes) {
+        const id = change.change_id;
+        if (typeof id !== "number" || id <= changeCursor) {
+          continue;
+        }
+        if (id > changeCursor + 1) {
+          node.warn(`${id - changeCursor - 1} detection change(s) were no longer available on the device`);
+        }
+        changeCursor = id;
+        // Only emit when there is at least one detection, and once per frame.
+        if (change.total > 0 && change.result_seq > startSeq && !triggerSeqs.has(change.result_seq)) {
+          emit(change);
+        }
+      }
+      if (!triggered) {
+        const { total, text } = describe(body);
+        node.status({ fill: total > 0 ? "green" : "blue", shape: "dot", text });
+      }
+      return true;
     }
 
     // Emit the trigger results carried by a snapshot and advance the cursor.
@@ -214,6 +281,10 @@ module.exports = function (RED) {
           // Emit even when the breakdown is unchanged (the scene may be
           // static) and even when it is empty — one message per trigger.
           lastSignature = buildSignature(result);
+          triggerSeqs.add(result.result_seq);
+          if (triggerSeqs.size > 64) {
+            triggerSeqs.delete(triggerSeqs.values().next().value);
+          }
           const { total, text } = describe(result);
           node.status({
             fill: total > 0 ? "green" : "blue",
