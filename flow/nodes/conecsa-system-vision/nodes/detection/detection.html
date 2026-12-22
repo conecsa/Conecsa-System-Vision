@@ -10,6 +10,7 @@
       mode: { value: "on-change" },
       interval: { value: "5", validate: RED.validators.number() },
       includeFrame: { value: true },
+      emitOnTrigger: { value: false },
       deviceId: { value: "" },
     },
     inputs: 0,
@@ -78,6 +79,16 @@
     />
   </div>
   <div class="form-row">
+    <label for="node-input-emitOnTrigger"
+      ><i class="fa fa-bolt"></i> Emit on trigger</label
+    >
+    <input
+      type="checkbox"
+      id="node-input-emitOnTrigger"
+      style="display:inline-block; width:auto; vertical-align:top"
+    />
+  </div>
+  <div class="form-row">
     <label for="node-input-deviceId"><i class="fa fa-id-card"></i> Device ID</label>
     <input type="text" id="node-input-deviceId" placeholder="optional · else DEVICE_ID env / hub matches by IP" />
   </div>
@@ -93,7 +104,8 @@
     is the recognized person's name (or <code>unknown</code>).
     Uses user-assigned class names. Optionally includes the processed frame
     as base64 JPEG. Emits only while there is at least one result
-    (<code>total</code> above 0).
+    (<code>total</code> above 0), except for the message that
+    <b>Emit on trigger</b> sends after each trigger.
   </p>
   <h3>Connection</h3>
   <p>
@@ -116,6 +128,24 @@
     <dd>Polling interval in seconds (only used in <code>interval</code> mode).</dd>
     <dt>includeFrame <span class="property-type">boolean</span></dt>
     <dd>Whether to include the processed frame as base64 in the output.</dd>
+    <dt>emitOnTrigger <span class="property-type">boolean</span></dt>
+    <dd>
+      Emit one message each time a trigger fires: the camera trigger being
+      enabled (by the <b>camera-trigger</b> node, the hub or the device
+      screen) or, with GPIO trigger mode on, the trigger input (pin 7) going
+      high. The message is the inference of the first frame the device
+      admitted after that trigger, even when the result is the same as
+      before and even when it is empty (<code>total</code> 0); it carries
+      <code>payload.trigger_id</code> and <code>payload.trigger_source</code>
+      (<code>trigger</code> or <code>gpio</code>). Meant for
+      capture-on-demand flows: pulse the trigger, take the result. The device
+      keeps one entry per trigger, so triggers in quick succession each get
+      their own message. If no frame is processed within 5 s (detection
+      stopped, no camera, the other trigger closed) the badge shows
+      <i>trigger: no result</i>, the node logs a warning and nothing is
+      sent. Needs a device that reports <code>trigger_results</code> in its
+      snapshot.
+    </dd>
     <dt>deviceId <span class="property-type">string</span></dt>
     <dd>
       Optional device identifier sent to the conecsa-hub-vision hub (or the
@@ -183,6 +213,12 @@
     <dd>Runtime type (e.g. "TensorRT", "PyTorch").</dd>
     <dt>payload.frame <span class="property-type">string|null</span></dt>
     <dd>Base64-encoded JPEG of the processed frame (null if disabled).</dd>
+    <dt>payload.result_seq <span class="property-type">number</span></dt>
+    <dd>
+      Stamp of the inference the payload comes from: advances with every
+      processed frame and stays put while the camera trigger is disabled.
+      Absent on older devices.
+    </dd>
     <dt>payload.device_id <span class="property-type">string</span></dt>
     <dd>Device identifier (see <code>deviceId</code> config).</dd>
   </dl>

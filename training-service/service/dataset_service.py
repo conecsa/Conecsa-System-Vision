@@ -45,31 +45,45 @@ model only performs at the scale it was trained at; images the grid cannot
 slice (a legacy 640×640 letterboxed dataset, a square image) and every image
 when tiling is off are symlinked whole (same volume).
 """
+import hashlib
 import json
 import logging
 import os
 import random
+import shutil
 import threading
 import time
 import uuid
 import zipfile
-from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple, Union
+from dataclasses import dataclass, replace
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 from conecsa_common import atomic_write_bytes, atomic_write_json, read_json
+from conecsa_common.atomic import fsync_dir
 from conecsa_common.tasks import (
     CLASSIFY,
     FACE,
+    class_name_of,
     is_reserved_face_name,
     person_key,
     task_or_default,
 )
 
+from .shard_partition import PartitionError, Photo, partition
 from .tile_split import TileSpec, TileSplitStats, materialize_tiles
 
 logger = logging.getLogger(__name__)
 
 GEOMETRY_FRAMES = "frames"
+
+#: A committed class removal still being switched in (see
+#: ``DatasetService._finish_class_change``) and the same directory while it is
+#: staged or discarded, when it means nothing.
+_CLASS_CHANGE_DIR = ".class-change"
+_CLASS_CHANGE_TMP = ".class-change.tmp"
+#: Every class index removed so far, in order. Its length is the dataset's class
+#: revision: ids taken at an older one are moved through the removals since.
+_CLASS_REMOVALS = "class-removals.json"
 
 #: The one label kind each dataset task accepts.
 _LABEL_KIND = {"detect": "boxes", "segment": "polygons", "classify": "an image class",
@@ -313,6 +327,17 @@ def validate_dataset_name(name: str) -> str:
     return name
 
 
+def shift_class(class_id: int, removed: Sequence[int]) -> Optional[int]:
+    """``class_id`` after the classes ``removed``, in order, are gone: ``None``
+    for one of them, one less for every one below it."""
+    for index in removed:
+        if class_id == index:
+            return None
+        if class_id > index:
+            class_id -= 1
+    return class_id
+
+
 class DatasetService:
     """CRUD for one dataset's images, YOLO labels and class list on disk.
 
@@ -328,8 +353,21 @@ class DatasetService:
         # Set by TrainingService while a job runs; dataset mutations are
         # rejected so the symlinked split cannot change under the trainer.
         self.frozen = False
+        # Set by the registry once the dataset's directory is gone (see
+        # mark_removed): a handle obtained before the deletion must not
+        # write, or the atomic writers would recreate the directory.
+        self._removed = False
+        # A committed class removal that a stop (or a failing disk) left half
+        # switched in: finished here, or else before the next label access.
+        self._class_change_pending = os.path.isdir(self._class_change_dir)
+        try:
+            self._finish_class_change()
+        except OSError as exc:
+            logger.error("Dataset %s: could not finish an interrupted class removal: %s",
+                         dataset_id, exc)
         os.makedirs(self._images_dir, exist_ok=True)
-        os.makedirs(self._labels_dir, exist_ok=True)
+        if not self._class_change_pending:
+            os.makedirs(self._labels_dir, exist_ok=True)
 
     # ── paths ─────────────────────────────────────────────────────────────────
 
@@ -349,6 +387,10 @@ class DatasetService:
     def _meta_file(self) -> str:
         return os.path.join(self._root, "meta.json")
 
+    @property
+    def _class_change_dir(self) -> str:
+        return os.path.join(self._root, _CLASS_CHANGE_DIR)
+
     def _image_path(self, image_id: str) -> str:
         """Image path."""
         self._check_id(image_id)
@@ -357,6 +399,7 @@ class DatasetService:
     def _label_path(self, image_id: str) -> str:
         """Label path."""
         self._check_id(image_id)
+        self._finish_class_change()
         return os.path.join(self._labels_dir, f"{image_id}.txt")
 
     @staticmethod
@@ -365,8 +408,24 @@ class DatasetService:
         if not image_id or not all(c in "0123456789abcdef-" for c in image_id):
             raise DatasetError(f"Invalid image id '{image_id}'")
 
+    def exclusive(self):
+        """The dataset's write lock, for the registry: held while the
+        directory is renamed away, so no write is in flight across it."""
+        return self._lock
+
+    def mark_removed(self) -> None:
+        """The dataset was deleted: every later mutation through this handle
+        is refused. Called by the registry with :meth:`exclusive` held."""
+        self._removed = True
+
+    def _check_live(self) -> None:
+        """Refuse to write through the handle of a deleted dataset."""
+        if self._removed:
+            raise DatasetError(f"Dataset '{self.dataset_id}' not found")
+
     def _check_frozen(self) -> None:
-        """Check frozen."""
+        """Check frozen (and that the dataset still exists)."""
+        self._check_live()
         if self.frozen:
             raise DatasetError("Dataset is locked while a training job is running")
 
@@ -391,9 +450,10 @@ class DatasetService:
         the stored image's space) a segmentation dataset, ``image_class`` (a
         class name; empty or ``None`` means no class) a classification
         dataset — the dataset's task decides which kind it accepts. Class
-        names are resolved against classes.json under the lock (missing names
-        are appended), so the name→id mapping stays consistent with the
-        written label file. Polygons are normalized at the image's size.
+        names are resolved against classes.json under the lock
+        (``_resolve_class``: a display colour does not make another class;
+        missing names are appended), so the name→id mapping stays consistent
+        with the written label file. Polygons are normalized at the image's size.
         Everything is validated before any write.
         """
         image_class = (image_class or "").strip() or None
@@ -413,21 +473,22 @@ class DatasetService:
             for p in polygons:
                 check_polygon_points(p.points)
             classes = self._load_classes()
+            ids: Dict[str, int] = {}
             for name in box_names + polygon_names + ([class_name] if class_name else []):
-                if name not in classes:
-                    classes.append(name)
+                if name not in ids:
+                    ids[name] = self._resolve_class(name, classes)
             resolved = [
-                Box(classes.index(name), b.cx, b.cy, b.w, b.h)
+                Box(ids[name], b.cx, b.cy, b.w, b.h)
                 for name, b in zip(box_names, boxes, strict=False)
             ]
             rings: List[Polygon] = []
             if polygons:
                 width, height = self._stored_size(jpeg=jpeg)
                 rings = normalize_polygons(
-                    [Polygon(classes.index(name), p.points, p.instance)
+                    [Polygon(ids[name], p.points, p.instance)
                      for name, p in zip(polygon_names, polygons, strict=True)],
                     width, height)
-            class_id = classes.index(class_name) if class_name is not None else None
+            class_id = ids[class_name] if class_name is not None else None
             self._save_classes(classes)
             image_id = str(uuid.uuid4())
             with open(self._image_path(image_id), "wb") as f:
@@ -521,14 +582,20 @@ class DatasetService:
             try:
                 for _ in range(count):
                     new_id = str(uuid.uuid4())
+                    # Registered before the first write: a copy that fails
+                    # half way is rolled back too.
+                    created.append(new_id)
                     with open(self._image_path(new_id), "wb") as f:
                         f.write(jpeg)
                     if uses_image_class(task):
                         self._write_image_class(new_id, image_class)
                     else:
                         self._write_shapes(new_id, task, shapes)
-                    created.append(new_id)
                     replicas.add(new_id)
+                # Last, and inside the rollback: without the replica flag the
+                # copies would pass for images of their own.
+                meta["replica_image_ids"] = sorted(replicas)
+                self._save_meta(meta)
             except Exception:
                 # Best-effort rollback so we don't leave untracked images behind.
                 for rid in created:
@@ -540,9 +607,6 @@ class DatasetService:
                             # if creation failed part-way or it was removed earlier.
                             pass
                 raise
-
-            meta["replica_image_ids"] = sorted(replicas)
-            self._save_meta(meta)
             return len(created)
 
     def _forget_replica(self, image_id: str) -> None:
@@ -599,6 +663,7 @@ class DatasetService:
             if os.path.exists(path):
                 os.remove(path)
             return
+        self._check_live()
         atomic_write_bytes(path, f"{int(class_id)}\n".encode("utf-8"), mode=0o644)
 
     def _read_polygons(self, image_id: str) -> List[Polygon]:
@@ -629,11 +694,16 @@ class DatasetService:
             if os.path.exists(path):
                 os.remove(path)
             return
-        lines = [
-            f"{p.class_id} " + " ".join(f"{x:.6f} {y:.6f}" for x, y in p.points)
+        self._check_live()
+        atomic_write_bytes(path, self._polygon_rows(polygons), mode=0o644)
+
+    @staticmethod
+    def _polygon_rows(polygons: List[Polygon]) -> bytes:
+        """A segmentation label file's content: one row per ring."""
+        return "".join(
+            f"{p.class_id} " + " ".join(f"{x:.6f} {y:.6f}" for x, y in p.points) + "\n"
             for p in polygons
-        ]
-        atomic_write_bytes(path, ("\n".join(lines) + "\n").encode("utf-8"), mode=0o644)
+        ).encode("utf-8")
 
     def _read_shapes(self, image_id: str, task: str) -> list:
         """The box or polygon rows of an image (``[]`` for an image-class dataset)."""
@@ -690,6 +760,14 @@ class DatasetService:
         with self._lock:
             return self._read_boxes(image_id)
 
+    def read_labels(self, image_id: str) -> Tuple[
+            List[Box], List[Polygon], Optional[int], int]:
+        """An image's boxes, polygons and class with the class revision their
+        ids belong to, all from the same moment."""
+        with self._lock:
+            return (self.get_labels(image_id), self.get_polygons(image_id),
+                    self.get_image_class(image_id), len(self._load_removals()))
+
     def get_image_class(self, image_id: str) -> Optional[int]:
         """The image's class in a classification dataset (``None``: unlabeled or another task)."""
         if not os.path.exists(self._image_path(image_id)):
@@ -701,14 +779,28 @@ class DatasetService:
 
     def set_labels(self, image_id: str, boxes: List[Box],
                    image_class: Optional[int] = None,
-                   polygons: Optional[List[Polygon]] = None) -> None:
+                   polygons: Optional[List[Polygon]] = None,
+                   revision: Optional[int] = None) -> None:
         """Replace an image's labels: ``boxes`` for a detection dataset,
         ``polygons`` for a segmentation dataset (normalized at the stored
         image's size), the ``image_class`` id (``None`` clears it) for a
-        classification dataset."""
+        classification dataset.
+
+        ``revision`` is the class revision the ids were taken at (the length
+        of ``class_list``'s removals). A save made before its author knew of a
+        removal is moved to the current numbering like the stored labels were:
+        the removed class's labels go, the ids above it come down."""
         polygons = list(polygons or [])
         with self._lock:
             self._check_frozen()
+            removed = self._removals_since(revision)
+            if removed:
+                boxes = [replace(b, class_id=c) for b in boxes
+                         if (c := shift_class(b.class_id, removed)) is not None]
+                polygons = [replace(p, class_id=c) for p in polygons
+                            if (c := shift_class(p.class_id, removed)) is not None]
+                if image_class is not None:
+                    image_class = shift_class(image_class, removed)
             if not os.path.exists(self._image_path(image_id)):
                 raise DatasetError(f"Image '{image_id}' not found")
             task = self._task_locked()
@@ -742,17 +834,22 @@ class DatasetService:
             if os.path.exists(path):
                 os.remove(path)
             return
-        lines = [
-            f"{b.class_id} {b.cx:.6f} {b.cy:.6f} {b.w:.6f} {b.h:.6f}"
+        self._check_live()
+        atomic_write_bytes(path, self._box_rows(boxes), mode=0o644)
+
+    @staticmethod
+    def _box_rows(boxes: List[Box]) -> bytes:
+        """A detection label file's content: one row per box."""
+        return "".join(
+            f"{b.class_id} {b.cx:.6f} {b.cy:.6f} {b.w:.6f} {b.h:.6f}\n"
             for b in boxes
-        ]
-        atomic_write_bytes(path, ("\n".join(lines) + "\n").encode("utf-8"),
-                           mode=0o644)
+        ).encode("utf-8")
 
     # ── classes ───────────────────────────────────────────────────────────────
 
     def _load_classes(self) -> List[str]:
         """Load classes."""
+        self._finish_class_change()
         if not os.path.exists(self._classes_file):
             return []
         try:
@@ -763,8 +860,30 @@ class DatasetService:
             logger.warning("classes.json unreadable; treating as empty")
             return []
 
+    def _load_removals(self) -> List[int]:
+        """The class removals so far (see ``_CLASS_REMOVALS``)."""
+        self._finish_class_change()
+        data = read_json(os.path.join(self._root, _CLASS_REMOVALS), [])
+        return [int(i) for i in data] if isinstance(data, list) else []
+
+    def class_list(self) -> Tuple[List[str], List[int]]:
+        """The classes and the removals that led to their numbering, as one."""
+        with self._lock:
+            return self._load_classes(), self._load_removals()
+
+    def _removals_since(self, revision: Optional[int]) -> List[int]:
+        """The classes removed since a caller read the list at ``revision``
+        (``None``: a caller that does not say, taken as up to date)."""
+        removals = self._load_removals()
+        if revision is None:
+            return []
+        if revision > len(removals):
+            raise DatasetError("The dataset's classes changed; open the dataset again")
+        return removals[revision:]
+
     def _save_classes(self, classes: List[str]) -> None:
         """Save classes (atomic + fsync; power-cut safe)."""
+        self._check_live()
         atomic_write_json(self._classes_file, classes, mode=0o644,
                           ensure_ascii=False)
 
@@ -809,6 +928,30 @@ class DatasetService:
             return a == b
         return person_key(a) == person_key(b)
 
+    def _resolve_class(self, name: str, classes: List[str]) -> int:
+        """The id ``name`` stands for in ``classes``, appended when missing.
+
+        The same entry first; else the one naming the same class with another
+        display colour or none (the same person, in a face dataset), which
+        keeps its text and id. Several such entries are refused: which of them
+        the labels belong to is not ours to guess. The caller holds the lock.
+        """
+        if name in classes:
+            return classes.index(name)
+        # A face dataset's names are people, compared without letter case.
+        key = person_key if self._task_locked() == FACE else str
+        plain = key(class_name_of(name))
+        same = [i for i, c in enumerate(classes) if key(class_name_of(c)) == plain]
+        if len(same) > 1:
+            found = ", ".join(f"'{classes[i]}'" for i in same)
+            raise DatasetError(
+                f"Class '{name}' matches several classes of this dataset ({found}); "
+                "rename or remove the extra ones first")
+        if same:
+            return same[0]
+        classes.append(name)
+        return len(classes) - 1
+
     def add_class(self, name: str) -> List[str]:
         """Add class."""
         with self._lock:
@@ -821,12 +964,17 @@ class DatasetService:
             self._save_classes(classes)
             return classes
 
-    def rename_class(self, index: int, name: str) -> List[str]:
-        """Rename class."""
+    def rename_class(self, index: int, name: str,
+                     revision: Optional[int] = None) -> List[str]:
+        """Rename the class that was at ``index`` at class ``revision``."""
         with self._lock:
             self._check_frozen()
             name = self._validate_class_name_for_task(name)
             classes = self._load_classes()
+            current = shift_class(index, self._removals_since(revision))
+            if current is None:
+                raise DatasetError("The class was removed meanwhile")
+            index = current
             if not 0 <= index < len(classes):
                 raise DatasetError(f"No class at index {index}")
             if any(self._same_person(name, c) for i, c in enumerate(classes) if i != index):
@@ -835,45 +983,116 @@ class DatasetService:
             self._save_classes(classes)
             return classes
 
-    def remove_class(self, index: int) -> List[str]:
+    def remove_class(self, index: int, expected_name: str = "") -> List[str]:
         """Remove a class: drop its boxes or polygons from every label file (a
         classification image of that class becomes unlabeled) and decrement
-        the ids above it so the label files stay consistent with classes.json."""
+        the ids above it so the label files stay consistent with classes.json.
+
+        With ``expected_name``, refused unless that is the class at ``index``:
+        a repeated or outdated request must not remove its successor."""
         with self._lock:
             self._check_frozen()
             classes = self._load_classes()
             if not 0 <= index < len(classes):
                 raise DatasetError(f"No class at index {index}")
+            if expected_name and classes[index] != expected_name:
+                raise DatasetError(
+                    f"The class list changed: class {index} is now '{classes[index]}', "
+                    f"not '{expected_name}'")
             classes.pop(index)
-            task = self._task_locked()
-            image_class_task = uses_image_class(task)
-            for name in os.listdir(self._labels_dir):
-                if not name.endswith(".txt"):
-                    continue
-                image_id = name[:-4]
-                if image_class_task:
-                    current = self._read_image_class(image_id)
-                    if current is not None:
-                        self._write_image_class(
-                            image_id, None if current == index
-                            else current - 1 if current > index else current)
-                    continue
-                if task == "segment":
-                    self._write_polygons(image_id, [
-                        Polygon(p.class_id - 1 if p.class_id > index else p.class_id,
-                                p.points, p.instance)
-                        for p in self._read_polygons(image_id) if p.class_id != index
-                    ])
-                    continue
-                boxes = self._read_boxes(image_id)
-                kept = [
-                    Box(b.class_id - 1 if b.class_id > index else b.class_id,
-                        b.cx, b.cy, b.w, b.h)
-                    for b in boxes if b.class_id != index
-                ]
-                self._write_boxes(image_id, kept)
-            self._save_classes(classes)
+            self._stage_class_change(index, classes)
+            self._class_change_pending = True
+            self._finish_class_change()
             return classes
+
+    def _stage_class_change(self, index: int, classes: List[str]) -> None:
+        """Write the labels without class ``index`` beside the live ones.
+
+        Class ids only mean something together with classes.json, so the label
+        files and the list have to change as one. The complete new generation
+        (every label file, the class list and the removal log) is staged first; renaming the
+        staging directory to its committed name is the commit point. A failure
+        before it leaves the dataset as it was.
+        """
+        staging = os.path.join(self._root, _CLASS_CHANGE_TMP)
+        shutil.rmtree(staging, ignore_errors=True)
+        labels = os.path.join(staging, "labels")
+        try:
+            os.makedirs(labels)
+            task = self._task_locked()
+            for name in os.listdir(self._labels_dir):
+                if name.endswith(".txt"):
+                    self._stage_label(name[:-4], task, index, os.path.join(labels, name))
+            fsync_dir(labels)
+            atomic_write_json(os.path.join(staging, "classes.json"), classes, mode=0o644,
+                              ensure_ascii=False)
+            atomic_write_json(os.path.join(staging, _CLASS_REMOVALS),
+                              [*self._load_removals(), index], mode=0o644)
+            os.rename(staging, self._class_change_dir)
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+        fsync_dir(self._root)
+
+    def _stage_label(self, image_id: str, task: str, index: int, dest: str) -> None:
+        """Write one label file without class ``index`` to ``dest`` (nothing
+        when no label is left; a hard link when no id changes)."""
+        if uses_image_class(task):
+            current = self._read_image_class(image_id)
+            ids = [] if current is None else [current]
+            data = f"{ids[0] - 1}\n".encode("utf-8") if ids and ids[0] > index else b""
+        elif task == "segment":
+            polygons = self._read_polygons(image_id)
+            ids = [p.class_id for p in polygons]
+            data = self._polygon_rows([
+                Polygon(p.class_id - 1 if p.class_id > index else p.class_id,
+                        p.points, p.instance)
+                for p in polygons if p.class_id != index])
+        else:
+            boxes = self._read_boxes(image_id)
+            ids = [b.class_id for b in boxes]
+            data = self._box_rows([
+                Box(b.class_id - 1 if b.class_id > index else b.class_id,
+                    b.cx, b.cy, b.w, b.h)
+                for b in boxes if b.class_id != index])
+        if all(i < index for i in ids):
+            os.link(self._label_path(image_id), dest)
+        elif data:
+            atomic_write_bytes(dest, data, mode=0o644)
+
+    def _finish_class_change(self) -> None:
+        """Switch a committed class removal in; a no-op without one.
+
+        Renames only, so a full disk cannot stop it half way, and every step
+        checks what is already done, so it can be repeated after an
+        interruption at any point. Runs before every label or class access
+        while a change is pending: ids and names are never read mixed.
+        """
+        if not self._class_change_pending:
+            return
+        with self._lock:
+            if not self._class_change_pending:
+                return
+            change = self._class_change_dir
+            new_labels = os.path.join(change, "labels")
+            if os.path.isdir(new_labels):
+                if os.path.isdir(self._labels_dir):
+                    os.rename(self._labels_dir, os.path.join(change, "old-labels"))
+                os.rename(new_labels, self._labels_dir)
+            new_classes = os.path.join(change, "classes.json")
+            if os.path.exists(new_classes):
+                os.replace(new_classes, self._classes_file)
+            new_removals = os.path.join(change, _CLASS_REMOVALS)
+            if os.path.exists(new_removals):
+                os.replace(new_removals, os.path.join(self._root, _CLASS_REMOVALS))
+            # All durable before the change stops being pending.
+            fsync_dir(change)
+            fsync_dir(self._root)
+            trash = os.path.join(self._root, _CLASS_CHANGE_TMP)
+            shutil.rmtree(trash, ignore_errors=True)
+            os.rename(change, trash)
+            self._class_change_pending = False
+            shutil.rmtree(trash, ignore_errors=True)
 
     # ── metadata (name / cover) ───────────────────────────────────────────────
 
@@ -894,6 +1113,7 @@ class DatasetService:
         labeled for detection, and the first save (rename, cover, replicate,
         ...) persists that explicitly.
         """
+        self._check_live()
         meta["geometry"] = normalize_geometry(meta.get("geometry"))
         meta["task"] = task_or_default(meta.get("task"))
         atomic_write_json(self._meta_file, meta, mode=0o644,
@@ -971,8 +1191,13 @@ class DatasetService:
         """Registry-card metadata with the cover resolved: the explicit cover
         if that image still exists, else the first (oldest) image, else ""."""
         with self._lock:
+            return self._meta_of(self.list_images())
+
+    def _meta_of(self, entries: List[ImageEntry]) -> Dict:
+        """:meth:`meta` from an image list already at hand: listing reads every
+        label file. The caller holds the lock."""
+        with self._lock:
             meta = self._load_meta()
-            entries = self.list_images()
             cover = str(meta.get("cover_image_id") or "")
             if not cover or not os.path.exists(os.path.join(self._images_dir, f"{cover}.jpg")):
                 # list_images() returns newest-first; default cover is the oldest image.
@@ -994,7 +1219,7 @@ class DatasetService:
         """Info."""
         with self._lock:
             entries = self.list_images()
-            meta = self.meta()
+            meta = self._meta_of(entries)
             return {
                 "image_count": len(entries),
                 "labeled_count": sum(1 for e in entries if e.labeled),
@@ -1032,11 +1257,11 @@ class DatasetService:
             raise DatasetError("Create at least one class before training")
         if info["labeled_count"] == 0:
             raise DatasetError("Label at least one image before training")
-        if info["task"] == "classify":
-            present = {e.image_class for e in self.list_images() if e.image_class is not None}
-            if len(present) < 2:
-                raise DatasetError(
-                    "Label images of at least 2 classes before training a classifier")
+        with self._lock:
+            if info["task"] == CLASSIFY:
+                self._splittable_classes()
+            else:
+                self._splittable_photos()
 
     # ── export ────────────────────────────────────────────────────────────────
 
@@ -1047,10 +1272,11 @@ class DatasetService:
         count. Holds the lock so the archive is a consistent snapshot.
 
         With ``num_shards`` > 0, exports one deterministic IID shard instead:
-        images are shuffled with ``seed`` and assigned round-robin, so the N
-        shards of one seed are disjoint, cover the full dataset and differ in
-        size by at most one image. data.yaml always carries the full class
-        list, so per-shard checkpoints stay averageable (federated training).
+        the photos are dealt with all their copies (``shard_partition``) so
+        that each shard passes the training gate on its own, or the export is
+        refused (``DatasetError``). The N shards of one seed are disjoint in
+        content, cover the full dataset and are as even in images as whole
+        photos allow. data.yaml always carries the full class list, so per-shard checkpoints stay averageable (federated training).
 
         A classification dataset is exported one folder per class instead
         (``_export_class_folders``). A face dataset is never exported: its
@@ -1062,10 +1288,7 @@ class DatasetService:
             entries = self.list_images()
             classes = self._load_classes()
             if num_shards > 0:
-                rng = random.Random(seed)
-                shuffled = sorted(entries, key=lambda e: e.image_id)
-                rng.shuffle(shuffled)
-                entries = shuffled[shard_index::num_shards]
+                entries = self._shards_locked(num_shards, seed)[shard_index]
             if uses_image_class(self._task_locked()):
                 return self._export_class_folders(dest_path, entries, classes)
             with zipfile.ZipFile(dest_path, "w") as zf:
@@ -1085,6 +1308,36 @@ class DatasetService:
                     compress_type=zipfile.ZIP_DEFLATED,
                 )
             return len(entries)
+
+    def check_shards(self, num_shards: int) -> None:
+        """Raise ``DatasetError`` unless ``num_shards`` shards that each pass
+        the training gate can be exported, with any seed."""
+        with self._lock:
+            if self._task_locked() == FACE:
+                raise DatasetError(FACE_EXPORT_REFUSED)
+            self._shards_locked(num_shards, "")
+
+    def _shards_locked(self, num_shards: int, seed: str) -> List[List[ImageEntry]]:
+        """The images of every shard of ``seed``; the caller holds the lock."""
+        by_class = self._task_locked() == CLASSIFY
+        class_count = len(self._load_classes())
+        groups, photos = [], []
+        for group in self._photo_groups(sorted(self.list_images(), key=lambda e: e.image_id)):
+            if by_class:
+                # Images without a class have no folder to be exported in.
+                group = [e for e in group
+                         if e.image_class is not None and 0 <= e.image_class < class_count]
+                labels = frozenset(e.image_class for e in group if e.image_class is not None)
+            else:
+                labels = frozenset({0} if any(e.labeled for e in group) else ())
+            if group:
+                groups.append(group)
+                photos.append(Photo(len(group), labels))
+        try:
+            dealt = partition(photos, num_shards, self._config.MIN_IMAGES, by_class, seed)
+        except PartitionError as exc:
+            raise DatasetError(str(exc)) from exc
+        return [[e for i in shard for e in groups[i]] for shard in dealt]
 
     def _export_class_folders(self, dest_path: str, entries: List[ImageEntry],
                               classes: List[str]) -> int:
@@ -1111,6 +1364,75 @@ class DatasetService:
 
     # ── split builder ─────────────────────────────────────────────────────────
 
+    def _photo_groups(self, entries: List[ImageEntry]) -> List[List[ImageEntry]]:
+        """Group ``entries`` by photo: byte-identical JPEGs are one group.
+
+        Replicas are exact copies, and so are the ones whose flag was lost
+        (an exported and re-imported dataset, a federated shard), which is why
+        this compares content rather than ``replica``. Only files of equal
+        size are hashed. Groups keep the order of ``entries``, and each lists
+        its original before the flagged replicas.
+        """
+        by_size: Dict[int, List[ImageEntry]] = {}
+        for e in entries:
+            by_size.setdefault(os.path.getsize(self._image_path(e.image_id)), []).append(e)
+        groups: Dict[Tuple[int, str], List[ImageEntry]] = {}
+        key_of: Dict[str, Tuple[int, str]] = {}
+        for size, same_size in by_size.items():
+            for e in same_size:
+                digest = ""
+                if len(same_size) > 1:
+                    with open(self._image_path(e.image_id), "rb") as f:
+                        digest = hashlib.sha256(f.read()).hexdigest()
+                key_of[e.image_id] = (size, digest)
+        for e in entries:
+            groups.setdefault(key_of[e.image_id], []).append(e)
+        return [sorted(g, key=lambda e: e.replica) for g in groups.values()]
+
+    def _splittable_photos(self) -> List[List[ImageEntry]]:
+        """The labeled photos of a detection or segmentation dataset, grouped.
+
+        Raises ``DatasetError`` unless both sides of a split can get one, so
+        the training gate and the split refuse the same datasets.
+        """
+        groups = self._photo_groups([e for e in self.list_images() if e.labeled])
+        if not groups:
+            raise DatasetError("No labeled images to train on")
+        if len(groups) < 2:
+            raise DatasetError(
+                "Label at least 2 different images before training: one trains and one "
+                "validates (replicas do not count)")
+        return groups
+
+    def _splittable_classes(self) -> Tuple[Dict[int, List[List[ImageEntry]]], set]:
+        """``({class id: labeled photos, grouped}, ids of photos in several classes)``.
+
+        A photo labeled with more than one class can only train. Raises
+        ``DatasetError`` unless two classes can be on both sides of a split
+        (the same rule for the training gate and the split).
+        """
+        classes = self._load_classes()
+        by_class: Dict[int, List[List[ImageEntry]]] = {}
+        shared = set()
+        for photo in self._photo_groups(sorted(self.list_images(), key=lambda e: e.image_id)):
+            copies: Dict[int, List[ImageEntry]] = {}
+            for e in photo:
+                if e.image_class is not None and 0 <= e.image_class < len(classes):
+                    copies.setdefault(e.image_class, []).append(e)
+            for class_id, group in copies.items():
+                by_class.setdefault(class_id, []).append(group)
+                if len(copies) > 1:
+                    shared.add(group[0].image_id)
+        if len(by_class) < 2:
+            raise DatasetError("Label images of at least 2 classes before training a classifier")
+        in_both = [groups for groups in by_class.values()
+                   if len(groups) >= 2 and any(g[0].image_id not in shared for g in groups)]
+        if len(in_both) < 2:
+            raise DatasetError(
+                "A classifier needs at least 2 classes with 2 or more different labeled "
+                "images each (replicas do not count)")
+        return by_class, shared
+
     def build_split(self, job_id: str, val_fraction: float = 0.2, *,
                     tile: TileSpec = None, overlap: float = 0.2,
                     min_visible: float = 0.25) -> SplitResult:
@@ -1118,7 +1440,10 @@ class DatasetService:
 
         Only labeled images participate — ultralytics treats label-less
         images as background, which is rarely what an operator collecting 20
-        captures intends. With ``tile`` (``"auto"`` = the image's short side,
+        captures intends. The split is over photos, not files: every copy of
+        a photo stays on one side, a validation photo is used once and its
+        copies are left out, so replicas only ever oversample the training
+        side. With ``tile`` (``"auto"`` = the image's short side,
         or pixels) each image of both splits is written as its tile crops with
         per-tile labels (``service.tile_split``), so the validation metrics
         describe the geometry the model is deployed in; ``tile=None`` and
@@ -1134,9 +1459,7 @@ class DatasetService:
                     "A face dataset builds a gallery (build_face_package), not a training split")
             if task == "classify":
                 return self._build_classify_split(job_id, val_fraction)
-            entries = [e for e in self.list_images() if e.labeled]
-            if not entries:
-                raise DatasetError("No labeled images to train on")
+            shuffled = self._splittable_photos()
             classes = self._load_classes()
 
             root = os.path.join(self._config.runs_dir, job_id, "dataset")
@@ -1145,12 +1468,12 @@ class DatasetService:
                 os.makedirs(os.path.join(root, split, "labels"), exist_ok=True)
 
             rng = random.Random(job_id)
-            shuffled = entries[:]
             rng.shuffle(shuffled)
             # At least 1 validation image, at least 1 training image.
             n_val = min(max(1, int(round(len(shuffled) * val_fraction))),
                         len(shuffled) - 1)
-            splits = {"valid": shuffled[:n_val], "train": shuffled[n_val:]}
+            splits = {"valid": [group[0] for group in shuffled[:n_val]],
+                      "train": [e for group in shuffled[n_val:] for e in group]}
 
             stats = TileSplitStats()
             counts: Dict[str, int] = {}
@@ -1269,31 +1592,28 @@ class DatasetService:
         class of the dataset gets a folder in both splits, even an empty one
         (ultralytics loads them with ``allow_empty``), so the class indices —
         the sorted folder names — are the same in both splits and in every
-        federated shard. Each class is split on its own, so every class with
-        two or more labeled images is in both; unlabeled images are left out
+        federated shard. Each class is split on its own and by photo (see
+        ``build_split``), so every class with two or more different labeled
+        photos is in both; unlabeled images are left out
         and there is no tiling (a classifier sees the whole frame).
         """
         classes = self._load_classes()
-        by_class: Dict[int, List[str]] = {}
-        for e in self.list_images():
-            if e.image_class is not None and 0 <= e.image_class < len(classes):
-                by_class.setdefault(e.image_class, []).append(e.image_id)
+        by_class, shared = self._splittable_classes()
 
         rng = random.Random(job_id)
         splits: Dict[str, Dict[int, List[str]]] = {"train": {}, "val": {}}
         for class_id in sorted(by_class):
-            ids = sorted(by_class[class_id])
-            rng.shuffle(ids)
+            groups = by_class[class_id]
+            rng.shuffle(groups)
+            groups.sort(key=lambda g: g[0].image_id in shared)
             n_val = 0
-            if len(ids) >= 2:
-                # At least 1 validation image and at least 1 training image.
-                n_val = min(max(1, int(round(len(ids) * val_fraction))), len(ids) - 1)
-            splits["val"][class_id] = ids[:n_val]
-            splits["train"][class_id] = ids[n_val:]
+            if len(groups) >= 2:
+                # At least 1 validation photo and at least 1 training photo.
+                n_val = min(max(1, int(round(len(groups) * val_fraction))), len(groups) - 1,
+                            sum(g[0].image_id not in shared for g in groups))
+            splits["val"][class_id] = [g[0].image_id for g in groups[:n_val]]
+            splits["train"][class_id] = [e.image_id for g in groups[n_val:] for e in g]
         in_both = [c for c in by_class if splits["train"][c] and splits["val"][c]]
-        if len(in_both) < 2:
-            raise DatasetError(
-                "A classifier needs at least 2 classes with 2 or more labeled images each")
 
         root = os.path.join(self._config.runs_dir, job_id, "dataset")
         counts: Dict[str, int] = {}

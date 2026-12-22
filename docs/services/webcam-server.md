@@ -75,12 +75,15 @@ region holds 4 KiB, room for the IP camera list. With the IP camera source each
 camera gets a segment of the same layout, `<SHM_NAME>_ip<N>`, holding RAW BGR
 frames, and the main segment carries no frames.
 
-The segment carries **SHM protocol version 3** — the seqlock publication of
-version 2 with the larger config region and the RAW BGR format: the
+The segment carries **SHM protocol version 4** — the seqlock publication of
+version 2, the larger config region and the RAW BGR format of version 3, and
+the same publication rule for the config region: the
 writer makes the frame sequence odd, writes the payload into the inactive slot
 and then all its metadata, and makes the sequence even again; readers copy the
 frame only on an even sequence and accept it only when the sequence is
-unchanged afterwards, retrying a torn copy. The version is `SHM_VERSION` in
+unchanged afterwards, retrying a torn copy. The config region works the same way
+in the other direction, so the camera never applies a mix of two
+configurations. The version is `SHM_VERSION` in
 `webcam-server/src/webcam_server/shm.rs` and
 `os-base/conecsa_shm/camera_ring.py`, and readers reject any other version,
 so a mixed deployment fails loudly instead of tearing frames. Any layout

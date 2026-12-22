@@ -22,8 +22,10 @@ from ..postprocess.classify import probabilities_output
 from ..postprocess.contract import ContractError, check, check_probabilities
 from ..utils import load_class_labels
 from .detection_area_service import DetectionAreaService
+from .detection_buffer import signature as buffer_signature
 from .errors import NO_APPLICATION_MESSAGE, PreconditionFailed
 from .model_settings_service import ModelSettingsService
+from .trigger_ledger import TriggerLedger
 
 logger = logging.getLogger(__name__)
 
@@ -114,9 +116,16 @@ class DetectionService:
         self.is_running: bool = False
         self.lock: Lock = Lock()
         self.trigger_enabled: bool = True
+        # One correlated result per trigger (enable call or GPIO rising edge);
+        # shared with the GPIO gate and the pipeline.
+        self.triggers: TriggerLedger = TriggerLedger()
         self._detection_count: int = 0
         self._count_lock: Lock = Lock()
         self.last_detection_result: Optional[DetectionResult] = None
+        # Stamp of the last finished frame (DetectionResult.seq). Only ever
+        # advanced, and only by finish() on the single pipeline-finish thread,
+        # so no lock; never reset — a client checks inequality, not order.
+        self._result_seq: int = 0
         # The IP camera ids, in mosaic order, of the last finished frame
         # (None for a single camera). Per-stream task state is keyed by input
         # position, so it is reset whenever this changes.
@@ -459,6 +468,7 @@ class DetectionService:
             # the same class or person counts again, as after a partial outage.
             postprocessor.reset_state()
             decoded = PostprocessResult(frame, 0, [])
+        self._result_seq += 1
         result = DetectionResult(
             detections=decoded.items,
             processed_image=decoded.image,
@@ -469,6 +479,7 @@ class DetectionService:
             candidates=decoded.candidates,
             region_candidates=decoded.region_candidates,
             cameras=cameras,
+            seq=self._result_seq,
         )
         self.last_detection_result = result
         if self.buffer_service is not None:
@@ -687,7 +698,8 @@ class DetectionService:
         return self.buffer_service.pending_count() if self.buffer_service else 0
 
     def detections_snapshot(self, include_frame: bool = True,
-                            include_raw_frame: bool = False) -> dict:
+                            include_raw_frame: bool = False,
+                            after_trigger_id: Optional[int] = None) -> dict:
         """Build the latest-detections snapshot.
 
         Owns the business logic for `/api/v1/detections/snapshot` and the gRPC
@@ -697,9 +709,56 @@ class DetectionService:
         model/runtime metadata, the processed frame as a base64 JPEG (when
         ``include_frame``) and the clean frame — no overlay — as ``raw_frame``
         (when ``include_raw_frame``; used by the hub for dataset ingest).
+        ``result_seq`` stamps the inference the snapshot comes from: it only
+        changes when a new frame finished, so a poller can tell a fresh
+        result from the frozen one served while the trigger gate is closed.
+
+        ``trigger_epoch``/``latest_trigger_id`` describe the trigger ledger
+        (see :mod:`api.services.trigger_ledger`). With ``after_trigger_id``
+        the snapshot also carries ``trigger_results``: one entry per trigger
+        resolved after that id, each with the result of the frame admitted
+        for it — the latest-value fields above cannot answer a trigger.
         """
         result = self.last_detection_result
-        meta = {
+        meta = self._snapshot_meta()
+
+        if result is None:
+            snapshot = {"detections": [], "total": 0, "frame": None,
+                        "raw_frame": None, "result_seq": 0, **meta}
+        else:
+            snapshot = {
+                **self._result_body(result),
+                "frame": (_encode_frame_b64(result.processed_image)
+                          if include_frame and result.processed_image is not None
+                          else None),
+                "raw_frame": (_encode_frame_b64(result.raw_image)
+                              if include_raw_frame and result.raw_image is not None
+                              else None),
+                **meta,
+            }
+
+        # Whether the offline buffer's newest record is this very state: the
+        # hub records the live snapshot unless the drain will deliver it.
+        snapshot["backlog_holds_latest"] = self._backlog_holds(snapshot, result)
+
+        ledger = self._trigger_ledger()
+        if ledger is not None:
+            snapshot["trigger_epoch"] = ledger.epoch
+            snapshot["latest_trigger_id"] = ledger.latest_id()
+            if after_trigger_id is not None:
+                snapshot["trigger_results"] = [
+                    self._trigger_result(entry, include_frame, include_raw_frame)
+                    for entry in ledger.results(after_trigger_id)]
+        return snapshot
+
+    def _backlog_holds(self, snapshot: dict, result: Optional[DetectionResult]) -> bool:
+        if result is None or not self.buffer_service or not snapshot["pending_backlog"]:
+            return False
+        return self.buffer_service.holds_latest(buffer_signature(
+            snapshot["detections"], snapshot["total"], snapshot["model"]))
+
+    def _snapshot_meta(self) -> dict:
+        return {
             "task": self.application_task,
             # No runtime means no model — not the default path MODEL_PATH
             # falls back to after a deselect or on a blank device.
@@ -709,49 +768,82 @@ class DetectionService:
             "pending_backlog": self._pending_backlog(),
         }
 
-        if result is None:
-            return {"detections": [], "total": 0, "frame": None,
-                    "raw_frame": None, **meta}
-
+    def _result_body(self, result: DetectionResult) -> dict:
+        """The snapshot fields that describe one finished frame (no frames)."""
         detections, polygons_truncated = self._snapshot_items(result)
-
-        frame_b64 = None
-        if include_frame and result.processed_image is not None:
-            frame_b64 = _encode_frame_b64(result.processed_image)
-
-        raw_b64 = None
-        if include_raw_frame and result.raw_image is not None:
-            raw_b64 = _encode_frame_b64(result.raw_image)
-
-        snapshot = {
+        body: dict = {
             "detections": detections,
             "total": result.num_detections,
-            "frame": frame_b64,
-            "raw_frame": raw_b64,
-            **meta,
+            "result_seq": result.seq,
         }
         # Classification top-k; absent for other tasks so their snapshot is
         # unchanged. Neither the offline buffer nor the hub reads it.
         if result.candidates is not None:
-            snapshot["candidates"] = result.candidates
+            body["candidates"] = result.candidates
         # IP cameras: the mosaic layout, so a client can tell the cells apart
         # (rect normalized to the frame). Absent for a single camera.
         if result.cameras:
-            snapshot["cameras"] = self._camera_layout(result)
+            body["cameras"] = self._camera_layout(result)
             if result.region_candidates is not None:
-                snapshot["per_camera"] = self._per_camera_candidates(result)
+                body["per_camera"] = self._per_camera_candidates(result)
         # Only present when the polygon payload cap dropped rings.
         if polygons_truncated:
-            snapshot["polygons_truncated"] = True
-        return snapshot
+            body["polygons_truncated"] = True
+        return body
+
+    # ── Trigger results ────────────────────────────────────────────────────────
+
+    def _trigger_ledger(self) -> Optional[TriggerLedger]:
+        return getattr(self, "triggers", None)
+
+    def resolve_triggers(self, trigger_ids, result: DetectionResult) -> None:
+        """Record ``result`` as the answer to the triggers its frame carried.
+
+        Called by the pipeline's finish stage. The body is built now — the
+        entry outlives ``last_detection_result`` — and only for a frame that
+        actually carries a trigger.
+        """
+        ledger = self._trigger_ledger()
+        if ledger is None or not trigger_ids:
+            return
+        try:
+            body = {**self._result_body(result), **self._snapshot_meta()}
+        except Exception:  # noqa: BLE001 - the trigger then expires, explicitly
+            logger.exception("Trigger result could not be built")
+            ledger.release(trigger_ids)
+            return
+        ledger.complete(trigger_ids, body, result.processed_image, result.raw_image)
+
+    @staticmethod
+    def _trigger_result(entry: dict, include_frame: bool, include_raw_frame: bool) -> dict:
+        """One ``trigger_results`` item: the trigger, its outcome and — when a
+        frame answered it — that frame's snapshot (``frame`` is null once the
+        entry is too old to keep its image)."""
+        item = {"trigger_id": entry["trigger_id"], "trigger_source": entry["source"],
+                "trigger_status": entry["status"]}
+        if entry["snapshot"] is not None:
+            item.update(entry["snapshot"])
+            item["frame"] = (_encode_frame_b64(entry["processed"])
+                             if include_frame and entry["processed"] is not None else None)
+            item["raw_frame"] = (_encode_frame_b64(entry["raw"])
+                                 if include_raw_frame and entry["raw"] is not None else None)
+        return item
 
     # ── Trigger control ────────────────────────────────────────────────────────
 
-    def enable_trigger(self) -> None:
-        """Enable frame processing trigger."""
+    def enable_trigger(self) -> int:
+        """Enable frame processing trigger.
+
+        Every call is a request for the next inference, also while the gate
+        is already open: it opens a trigger in the ledger and returns its id
+        (0 without a ledger).
+        """
         with self.lock:
             self.trigger_enabled = True
-        logger.info("Trigger enabled")
+        ledger = self._trigger_ledger()
+        trigger_id = ledger.open("trigger") if ledger is not None else 0
+        logger.info("Trigger enabled (trigger %d)", trigger_id)
+        return trigger_id
 
     def disable_trigger(self) -> None:
         """Disable frame processing trigger (freeze last frame)."""

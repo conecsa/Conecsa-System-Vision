@@ -5,6 +5,7 @@
 """Classification datasets: one image class per image stored as a one-line
 label file, the training gate, the class-folder split and the folder-per-class
 export."""
+import itertools
 import os
 import shutil
 import zipfile
@@ -16,11 +17,14 @@ import pytest
 from service.dataset_import import import_dataset_zip
 from service.dataset_service import Box, DatasetError, DatasetService, LabelKindError, NamedBox
 
+_serial = itertools.count()
+
 
 def _jpeg():
+    """A JPEG of its own (trailing bytes differ): a different photo every call."""
     ok, buf = cv2.imencode(".jpg", np.full((40, 60, 3), 90, np.uint8))
     assert ok
-    return buf.tobytes()
+    return buf.tobytes() + b"%08d" % next(_serial)
 
 
 def _service(tmp_path, dataset_id, task):
@@ -126,7 +130,19 @@ class TestTrainingGate:
         with pytest.raises(DatasetError, match="at least 2 classes"):
             ds.validate_for_training()
         _add(ds, "dog")
+        # Two classes, but nothing to validate dog on: the split would refuse it.
+        with pytest.raises(DatasetError, match="2 or more different"):
+            ds.validate_for_training()
+        _add(ds, "dog")
         ds.validate_for_training()
+        ds.build_split("job-1")
+
+    def test_a_replica_is_not_a_second_image(self, ds):
+        _add(ds, "cat")
+        _add(ds, "cat")
+        ds.replicate_image(_add(ds, "dog").image_id, 5)
+        with pytest.raises(DatasetError, match="replicas do not count"):
+            ds.validate_for_training()
 
 
 class TestSplit:
@@ -166,6 +182,38 @@ class TestSplit:
         with pytest.raises(DatasetError, match="at least 2 classes with 2 or more"):
             ds.build_split("job-1")
 
+    def _photos(self, root, split):
+        """The distinct JPEGs of one split."""
+        return {p.read_bytes() for p in (root / split).glob("*/*.jpg")}
+
+    def test_replicas_stay_out_of_the_validation_split(self, ds, tmp_path):
+        for name in ("cat", "dog"):
+            for _ in range(4):
+                ds.replicate_image(_add(ds, name).image_id, 5)
+        split = ds.build_split("job-1")
+        root = tmp_path / "runs" / "job-1" / "dataset"
+        assert not self._photos(root, "train") & self._photos(root, "val")
+        # One photo per class, once; the other three train with their copies.
+        assert (split.train_count, split.valid_count) == (2 * 3 * 6, 2)
+
+    def test_replicas_do_not_make_a_second_photo(self, ds):
+        _add(ds, "cat")
+        _add(ds, "cat")
+        ds.replicate_image(_add(ds, "dog").image_id, 5)
+        with pytest.raises(DatasetError, match="replicas do not count"):
+            ds.build_split("job-1")
+
+    def test_a_photo_labeled_with_two_classes_only_trains(self, ds, tmp_path):
+        both = _jpeg()
+        for name in ("cat", "dog"):
+            ds.add_labeled_image(both, [], image_class=name)
+            _add(ds, name)
+        for n in range(8):
+            ds.build_split(f"job-{n}")
+            root = tmp_path / "runs" / f"job-{n}" / "dataset"
+            assert both not in self._photos(root, "val")
+            assert both in self._photos(root, "train")
+
 
 class TestExport:
     def test_the_export_reimports_as_the_same_classification_dataset(self, ds, tmp_path):
@@ -199,10 +247,11 @@ class TestExport:
         assert labels == ["0\n", "1\n"]
 
     def test_every_shard_carries_every_class(self, ds, tmp_path):
-        for name in ["cat", "dog", "cat", "dog"]:
+        for name in ["cat", "dog"] * 4:
             _add(ds, name)
+        _add(ds, "")    # unlabeled: in no shard
         for index in range(2):
             path = tmp_path / f"shard{index}.zip"
-            assert ds.export_zip(str(path), num_shards=2, shard_index=index, seed="s") == 2
+            assert ds.export_zip(str(path), num_shards=2, shard_index=index, seed="s") == 4
             with zipfile.ZipFile(path) as z:
                 assert z.read("classes.txt").decode() == "cat\ndog\n"

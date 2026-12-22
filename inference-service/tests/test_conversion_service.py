@@ -6,6 +6,7 @@
 import time
 
 import pytest
+from api.services import conversion_service
 from api.services.conversion_service import (
     ConversionJob,
     ConversionService,
@@ -196,6 +197,35 @@ def _run_inline(monkeypatch, tmp_path, *, engine_ok=True, exported=None, task=No
 def _sidecar(tmp_path):
     import json
     return json.loads((tmp_path / "Teste.settings.json").read_text())
+
+
+class TestFinishedJobRetention:
+    @staticmethod
+    def _add(svc, job_id):
+        svc._jobs[job_id] = ConversionJob(job_id, "m.pt", "/m.pt", "/m.onnx", "/m.engine")
+
+    def test_recent_completions_stay_and_active_jobs_survive(self):
+        svc = ConversionService()
+        self._add(svc, "active")
+        total = conversion_service._FINISHED_JOBS_KEPT + 15
+        for n in range(total):
+            self._add(svc, f"j{n}")
+            status = ConversionStatus.FAILED if n % 2 else ConversionStatus.DONE
+            svc._set_status(f"j{n}", status, progress=100, message="")
+        assert [j.job_id for j in svc.get_active_jobs()] == ["active"]
+        assert len(svc._jobs) == conversion_service._FINISHED_JOBS_KEPT + 1
+        assert svc.get_job("j14") is None
+        assert svc.get_job("j15") is not None
+        assert svc.get_job(f"j{total - 1}") is not None
+
+    def test_a_job_that_ends_long_after_it_started_is_kept(self):
+        svc = ConversionService()
+        self._add(svc, "slow")
+        for n in range(conversion_service._FINISHED_JOBS_KEPT + 5):
+            self._add(svc, f"j{n}")
+            svc._set_status(f"j{n}", ConversionStatus.DONE, progress=100, message="")
+        svc._set_status("slow", ConversionStatus.DONE, progress=100, message="")
+        assert svc.get_job("slow") is not None
 
 
 class TestRunJobKeepsTheCheckpoint:

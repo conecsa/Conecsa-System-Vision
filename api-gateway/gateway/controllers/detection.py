@@ -13,6 +13,7 @@ import detection_pb2 as det_pb  # noqa: E402
 import grpc
 from flask import Response, request
 
+from .. import clock
 from ..gpu import GpuBusy, Purpose, busy_response, gpu_session
 from ..grpc_clients import clients, inf
 from ..helpers import (
@@ -403,11 +404,25 @@ def get_detections_snapshot():
     # switch counting off, so a spoofed value is harmless.
     passive = request.args.get("passive", "false").lower() == "true"
     hub_pull = not passive and _hub_verified()
+    # ``after_trigger=<id>`` adds ``trigger_results``: the correlated result of
+    # every trigger resolved after that id (the reader's cursor).
+    after_trigger = None
+    if "after_trigger" in request.args:
+        after_trigger = request.args.get("after_trigger", type=int)
+        if after_trigger is None or after_trigger < 0:
+            return _json_error('"after_trigger" must be an integer >= 0', 400)
     try:
         # proto3 bool default is false; set it explicitly to match HTTP default-true.
-        r = clients.detection.Snapshot(inf.SnapshotRequest(
+        # The hub's clock rides its status poll, not this request: say whether
+        # that stamp left the wall clock in agreement, so the offline buffer
+        # anchors its records only on a clock known to be the hub's.
+        req = inf.SnapshotRequest(
             include_frame=include_frame, include_raw_frame=include_raw,
-            hub_pull=hub_pull))
+            hub_pull=hub_pull,
+            clock_synced=hub_pull and clock.hub_clock_agreed())
+        if after_trigger is not None:
+            req.after_trigger_id = after_trigger
+        r = clients.detection.Snapshot(req)
     except grpc.RpcError as exc:
         return _grpc_error(exc)
     return Response(r.json, status=200, mimetype="application/json")

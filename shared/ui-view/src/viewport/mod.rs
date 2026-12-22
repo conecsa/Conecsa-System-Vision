@@ -218,7 +218,10 @@ impl Gestures {
                 if let Some(((p0, p1), (n0, n1))) = pinch_pairs(&before, id, client) {
                     let prev_pair = (self.frac(p0), self.frac(p1));
                     let next_pair = (self.frac(n0), self.frac(n1));
-                    self.view.transform.update(|v| *v = v.pinch(prev_pair, next_pair));
+                    let (_, _, w, h) = self.gesture_rect.get_value();
+                    self.view
+                        .transform
+                        .update(|v| *v = v.pinch(prev_pair, next_pair, (w, h)));
                 }
                 claim(&ev);
             }
@@ -229,11 +232,17 @@ impl Gestures {
     /// Capture-phase pointerup / pointercancel on the viewport.
     pub fn release(self, ev: leptos::ev::PointerEvent) {
         let id = ev.pointer_id();
-        self.pointers.update_value(|ps| ps.retain(|p| p.id != id));
+        let mut tracked = false;
+        self.pointers.update_value(|ps| {
+            ps.retain(|p| {
+                tracked |= p.id == id;
+                p.id != id
+            });
+        });
         let Some(g) = self.gesture.get_value() else {
             return;
         };
-        let next = after_release(g, id, self.pointers.with_value(Vec::len));
+        let next = after_release(g, id, tracked, self.pointers.with_value(Vec::len));
         self.gesture.set_value(next);
         self.panning.set(matches!(next, Some(ViewGesture::Pan { .. })));
         ev.stop_propagation();

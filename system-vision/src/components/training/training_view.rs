@@ -24,6 +24,10 @@ use super::dataset_gallery::DatasetGallery;
 /// stopped (GPU handed over) for as long as this page is mounted.
 #[component]
 pub fn TrainingView(
+    /// Changes when any client changed a dataset.
+    datasets_refresh: ReadSignal<u32>,
+    /// The dataset a job is training on, empty without one.
+    training_dataset: ReadSignal<String>,
     set_current_view: WriteSignal<ViewMode>,
     set_pending_conversion: WriteSignal<Option<PendingConversion>>,
 ) -> impl IntoView {
@@ -156,6 +160,8 @@ pub fn TrainingView(
                                 <main class="app-main">
                                     <div class="w-full h-full min-h-0 overflow-y-auto">
                                         <DatasetGallery
+                                            datasets_refresh=datasets_refresh
+                                            training_dataset=training_dataset
                                             on_open=on_open
                                             set_error_msg=set_error_msg
                                             set_success_msg=set_success_msg

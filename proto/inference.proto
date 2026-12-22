@@ -91,6 +91,15 @@ message FaceSettingsRequest {
   optional uint32 max_faces = 3;
 }
 
+// EnableTrigger answer. Every enable call is a request for the next inference
+// and opens a trigger; `trigger_id` identifies its entry in the snapshot's
+// `trigger_results`. Ids restart with the service (see `trigger_epoch`).
+message TriggerResult {
+  bool success = 1;
+  string message = 2;
+  uint64 trigger_id = 3;
+}
+
 message CounterResponse {
   uint32 count = 1;
   bool trigger_enabled = 2;
@@ -104,6 +113,17 @@ message SnapshotRequest {
   // offline-buffer heartbeat — local consumers (Flow nodes, scripts) polling
   // the snapshot must not make the device believe the hub is online.
   bool hub_pull = 3;
+  // When set, the snapshot also carries `trigger_results`: one entry per
+  // trigger resolved after this id (0 = everything still retained), each with
+  // the result of the frame admitted for that trigger. A reader keeps the
+  // last `trigger_id` it received as its cursor.
+  optional uint64 after_trigger_id = 4;
+  // True when the gateway knows the device's wall clock agrees with the paired
+  // hub's: the last verified hub time stamp was applied or needed no step.
+  // A hub pull proves the caller's identity, not the clock — the stamp rides
+  // another request and its step can be skipped or fail — so the offline
+  // buffer records a clock sync anchor only for a pull that carries this.
+  bool clock_synced = 5;
 }
 message SnapshotResponse {
   string json = 1;                 // full snapshot JSON (DetectionService owns the schema); gateway relays verbatim
@@ -448,7 +468,7 @@ service DetectionControl {
   rpc SetFaceSettings(FaceSettingsRequest) returns (Result);
 
   // Trigger / counter
-  rpc EnableTrigger(Empty) returns (Result);
+  rpc EnableTrigger(Empty) returns (TriggerResult);
   rpc DisableTrigger(Empty) returns (Result);
   rpc GetCounter(Empty) returns (CounterResponse);
   rpc ResetCounter(Empty) returns (Result);

@@ -31,13 +31,9 @@ RUN apt-get update && apt-get install -y \
     protobuf-compiler \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy workspace lock file (shared at monorepo root) and crate manifest
-COPY Cargo.lock ./
-COPY webcam-server/Cargo.toml webcam-server/
-
-# Create a minimal workspace manifest so cargo can resolve dependencies
-# without needing the entire monorepo (frontend WASM sources, system-vision/, etc.)
-RUN printf '[workspace]\nmembers = ["webcam-server"]\n' > Cargo.toml
+# The crate builds on its own, from its committed lock file; the repo-root
+# workspace does not include it (and is absent from the open-source tree).
+COPY webcam-server/Cargo.toml webcam-server/Cargo.lock webcam-server/
 
 # proto/ is read by build.rs.
 COPY proto/ proto/
@@ -45,17 +41,15 @@ COPY proto/ proto/
 # Build dependencies only with a dummy binary (layer cache)
 RUN mkdir -p webcam-server/src && \
     echo "fn main() {}" > webcam-server/src/main.rs && \
-    cp webcam-server/Cargo.toml webcam-server/Cargo.toml.bak && \
-    cargo build --release --manifest-path webcam-server/Cargo.toml && \
-    rm -rf webcam-server/src && \
-    mv webcam-server/Cargo.toml.bak webcam-server/Cargo.toml
+    cargo build --release --locked --manifest-path webcam-server/Cargo.toml && \
+    rm -rf webcam-server/src
 
 COPY webcam-server/build.rs webcam-server/
 COPY webcam-server/src webcam-server/src
 
 # Touch main.rs so cargo detects the change and rebuilds the binary
 RUN touch webcam-server/src/main.rs && \
-    cargo build --release --manifest-path webcam-server/Cargo.toml
+    cargo build --release --locked --manifest-path webcam-server/Cargo.toml
 
 # ── Stage 2: Runtime ──────────────────────────────────────────────────────────
 FROM debian:bookworm-slim
@@ -85,7 +79,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=builder /app/target/release/webcam_server /app/webcam_server
+COPY --from=builder /app/webcam-server/target/release/webcam_server /app/webcam_server
 
 # Third-party notices for the runtime packages above (ffmpeg runs as a subprocess).
 COPY webcam-server/THIRD-PARTY-NOTICES.md /usr/share/doc/conecsa/THIRD-PARTY-NOTICES-webcam-server.md

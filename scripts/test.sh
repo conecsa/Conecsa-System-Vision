@@ -11,7 +11,8 @@
 #   1. Python (pytest)   — inference-service, training-service, api-gateway, os-base
 #   2. Python (pyright)  — static types across every Python service; baseline is 0
 #   3. Rust native       — ui-view, webcam-server, hub-vision (`cargo test`)
-#   4. Rust wasm         — system-vision, ui-view (`wasm-pack test`, headless browser)
+#   4. Rust wasm         — system-vision, ui-view, the manual's device simulator
+#                          (`wasm-pack test`, headless browser)
 #   5. Node-RED (jest)   — flow custom nodes
 #   6. Licenses          — `reuse lint` + no AGPL imports from Apache layers
 #
@@ -34,9 +35,10 @@
 #   SKIP_WASM=1 SKIP_NODE=1 scripts/test.sh
 #   PYTHON=/usr/bin/python3 scripts/test.sh    # pytest only — see the note above
 #
-# Granular skips: SKIP_PYTHON, SKIP_TYPES, SKIP_RUST, SKIP_WASM, SKIP_NODE.
-# Missing optional tools (pyright, wasm-pack, npm) are warned about and skipped
-# rather than failing the whole run.
+# Granular skips: SKIP_PYTHON, SKIP_TYPES, SKIP_RUST, SKIP_WASM, SKIP_NODE,
+# SKIP_LICENSES. A suite whose tool is missing (pyright, wasm-pack, npm) is
+# warned about and skipped, and the last lines name every suite that did not
+# run. With $CI set, a missing tool fails the run once the others are done.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -51,8 +53,29 @@ fi
 PYTHON="${PYTHON:-python3}"
 WASM_BROWSER="${WASM_BROWSER:-firefox}"
 
+# What ran and what did not, for the summary.
+RAN=()
+SKIPPED=()
+MISSING=()
+
+# selected NAME FLAG — whether to run a suite; notes it when FLAG=1 skips it.
+selected() {
+  if [[ "${!2:-0}" == "1" ]]; then
+    SKIPPED+=("$1 ($2=1)")
+    return 1
+  fi
+}
+
+# missing NAME WHAT [HINT…] — a selected suite cannot run here.
+missing() {
+  echo "!! $2 — skipping: $1"
+  MISSING+=("$1 ($2)")
+  shift 2
+  if (( $# )); then printf '   %s\n' "$@"; fi
+}
+
 # ── 1. Python ───────────────────────────────────────────────────────────────────
-if [[ "${SKIP_PYTHON:-0}" != "1" ]]; then
+if selected "pytest" SKIP_PYTHON; then
   # The Tier-1/2 modules that touch proto rely on the generated Python stubs
   # under api-gateway/gateway/proto (gitignored). Generate them if absent.
   if [[ ! -f "api-gateway/gateway/proto/inference_pb2.py" ]]; then
@@ -64,10 +87,11 @@ if [[ "${SKIP_PYTHON:-0}" != "1" ]]; then
     echo "==> pytest: $svc"
     ( cd "$svc" && "$PYTHON" -m pytest -q )
   done
+  RAN+=("pytest")
 fi
 
 # ── 2. Python (pyright) ─────────────────────────────────────────────────────────
-if [[ "${SKIP_TYPES:-0}" != "1" ]]; then
+if selected "pyright" SKIP_TYPES; then
   # Everything pyright needs is in pyrightconfig.json (venv, extraPaths, exclusions).
   # It resolves imports against the venv named THERE — ./.venv — regardless of
   # $PYTHON, of an activated virtualenv, or of which pyright binary we invoke. So
@@ -83,23 +107,24 @@ if [[ "${SKIP_TYPES:-0}" != "1" ]]; then
   fi
 
   if [[ -z "$PYRIGHT" ]]; then
-    echo "!! pyright not found — skipping type check"
-    echo "   (install: ./scripts/init.sh, or pip install -r requirements-dev.txt)"
+    missing "pyright" "pyright not found" \
+      "(install: ./scripts/init.sh, or pip install -r requirements-dev.txt)"
   elif [[ ! -x "$REPO_ROOT/.venv/bin/python" ]]; then
     # Without it, pyright silently falls back to some other interpreter and reports
     # the whole dependency tree as unresolved — errors that look like code defects
     # but are really "you have no .venv".
-    echo "!! .venv is missing — skipping type check"
-    echo "   pyrightconfig.json resolves imports against ./.venv (not \$PYTHON)."
-    echo "   Create it with ./scripts/init.sh, then re-run."
+    missing "pyright" ".venv is missing" \
+      "pyrightconfig.json resolves imports against ./.venv (not \$PYTHON)." \
+      "Create it with ./scripts/init.sh, then re-run."
   else
     echo "==> pyright: Python services"
     "$PYRIGHT"
+    RAN+=("pyright")
   fi
 fi
 
 # ── 3. Rust (native) ────────────────────────────────────────────────────────────
-if [[ "${SKIP_RUST:-0}" != "1" ]]; then
+if selected "cargo" SKIP_RUST; then
   # Shared Apache-2.0 UI crate: pure math and gesture decisions test natively,
   # the wasm32 DOM glue is covered by the clippy below and the wasm suite (4).
   echo "==> cargo test: ui-view"
@@ -127,8 +152,11 @@ if [[ "${SKIP_RUST:-0}" != "1" ]]; then
     echo "==> hub builder workspace layout"
     scripts/check-hub-builder.sh
   else
+    # Not a missing tool: the open-source tree never has it.
     echo "!! hub-vision not present in this checkout — skipping its suite"
+    SKIPPED+=("cargo: hub-vision (not in this checkout)")
   fi
+  RAN+=("cargo")
 fi
 
 # ── 3b. Rust (wasm-only manual crates: clippy + host unit tests) ───────────────
@@ -146,20 +174,26 @@ if [[ "${SKIP_RUST:-0}" != "1" && -d manual/shell ]]; then
 fi
 
 # ── 4. Rust (wasm, system-vision) ───────────────────────────────────────────────
-if [[ "${SKIP_WASM:-0}" != "1" ]]; then
+if selected "wasm-pack" SKIP_WASM; then
   if command -v wasm-pack >/dev/null 2>&1; then
     echo "==> wasm-pack test: system-vision (headless $WASM_BROWSER)"
     wasm-pack test --headless "--$WASM_BROWSER" system-vision
     echo "==> wasm-pack test: ui-view (headless $WASM_BROWSER)"
     wasm-pack test --headless "--$WASM_BROWSER" shared/ui-view
+    # Private, like the manual itself (see 3b).
+    if [[ -d manual/sim-device ]]; then
+      echo "==> wasm-pack test: manual sim-device (headless $WASM_BROWSER)"
+      wasm-pack test --headless "--$WASM_BROWSER" manual/sim-device
+    fi
+    RAN+=("wasm-pack")
   else
-    echo "!! wasm-pack not found — skipping system-vision wasm tests"
-    echo "   (install: cargo install wasm-pack; needs a browser + driver)"
+    missing "wasm-pack" "wasm-pack not found" \
+      "(install: cargo install wasm-pack; needs a browser + driver)"
   fi
 fi
 
 # ── 5. Node-RED (flow) ──────────────────────────────────────────────────────────
-if [[ "${SKIP_NODE:-0}" != "1" ]]; then
+if selected "jest" SKIP_NODE; then
   if command -v npm >/dev/null 2>&1; then
     FLOW_DIR="flow/nodes/conecsa-system-vision"
     echo "==> jest: $FLOW_DIR"
@@ -168,16 +202,30 @@ if [[ "${SKIP_NODE:-0}" != "1" ]]; then
       [[ -d node_modules ]] || npm install --no-audit --no-fund
       npm test
     )
+    RAN+=("jest")
   else
-    echo "!! npm not found — skipping Node-RED node tests"
+    missing "jest" "npm not found"
   fi
 fi
 
 # ── 6. Licenses (REUSE + Apache layers never import AGPL code) ──────────────────
-if [[ "${SKIP_LICENSES:-0}" != "1" ]]; then
+if selected "licenses" SKIP_LICENSES; then
   echo "==> license compliance"
   bash scripts/check-licenses.sh
+  RAN+=("licenses")
 fi
 
+# ── Summary ─────────────────────────────────────────────────────────────────────
 echo ""
-echo "All selected test suites passed."
+echo "${#RAN[@]} suite(s) passed: ${RAN[*]:-none}"
+if (( ${#SKIPPED[@]} )); then
+  echo "${#SKIPPED[@]} skipped:"
+  printf '  - %s\n' "${SKIPPED[@]}"
+fi
+if (( ${#MISSING[@]} )); then
+  echo "${#MISSING[@]} could NOT run, a tool is missing:"
+  printf '  - %s\n' "${MISSING[@]}"
+  if [[ -n "${CI:-}" ]]; then
+    exit 1
+  fi
+fi

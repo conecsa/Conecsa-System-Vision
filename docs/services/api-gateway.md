@@ -40,8 +40,29 @@ proto stubs on top of `conecsa-os-base:base`.
 
 !!! note "SSE thread budget"
     Waitress is thread-per-connection; long-lived MJPEG/SSE streams pin one
-    task thread each. Size `WAITRESS_THREADS` above the worst-case number of
-    concurrent streams.
+    task thread each. Streams therefore take a slot (`gateway/stream_slots.py`):
+    `WAITRESS_THREADS` minus `STREAM_RESERVED_THREADS` of them exist — 24 with
+    the defaults of 32 and 8 — and a stream asked for when none is free is
+    refused at once with `503` and `Retry-After: 5` instead of queueing. The
+    reserved threads only ever serve requests that end, so readiness and
+    status polls, the detections snapshot and configuration writes are never
+    stuck behind previews and event subscriptions. Stream clients reconnect on
+    their own and the device screen falls back to polling. The supported
+    maximum is thus 24 concurrent streams per device: as a guide, each open
+    device screen uses two or three (events, video, and the training preview
+    while it is shown), the hub's embedded device view the same, and a
+    Node-RED runtime one per stream path however many nodes watch the device
+    (the Conecsa nodes share their subscription). Raise `WAITRESS_THREADS`
+    for a site that needs more. With `WAITRESS_THREADS=1` there is no thread
+    to spare, so every stream is refused (and a warning logged at startup);
+    two threads allow one stream.
+
+!!! note "Video without new frames"
+    When a producer stops publishing, an MJPEG stream sends its last frame
+    again every 5 seconds: viewers keep the picture and carry on by themselves
+    when frames return, and a viewer that left is noticed at that write, which
+    frees its slot. When there has been no frame at all, the request is
+    answered with `503` after the same 5 seconds, and the client asks again.
 
 !!! note "Slow viewers get the newest frame, not a backlog"
     Each MJPEG client has its own generator (`gateway/media.py`) that copies

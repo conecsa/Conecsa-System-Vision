@@ -17,9 +17,11 @@
 //! the server (its own labels are dropped, the ids above it go down by one).
 //! A request captured before a removal ran still names classes by the old
 //! numbering, so each one records the numbering it was captured with (its
-//! `epoch`: how many removals had succeeded) and is rebased through the
-//! removals since — by the server's own rule, [`shift_class`] — right
-//! before it is sent. Nothing is dropped or blocked: an edit made while a
+//! `epoch`: how many removals the dataset had seen, the server's class
+//! revision) and is rebased through the removals since — by the server's own
+//! rule, [`shift_class`] — right before it is sent. The epoch goes with it: a
+//! removal this editor has not heard of (another client's, or its own whose
+//! answer was lost) is applied to the save by the server, by the same rule. Nothing is dropped or blocked: an edit made while a
 //! removal is pending is migrated like the labels on the server, and a
 //! second removal confirmed against the old list still removes the class
 //! the user picked.
@@ -58,9 +60,9 @@ pub(crate) enum LabelOp {
     /// Read an image's labels into the editor (dropped if another image is
     /// open by the time they arrive).
     Load(String),
-    /// Remove the class at `index` of the list as it was at `epoch` (the
-    /// one the user confirmed against).
-    RemoveClass { index: usize, epoch: usize },
+    /// Remove the class `name`, at `index` of the list as it was at `epoch`
+    /// (the one the user confirmed against).
+    RemoveClass { index: usize, name: String, epoch: usize },
 }
 
 /// Queue `op` behind the pending requests. A write right behind a pending
@@ -121,6 +123,12 @@ pub(crate) fn rebase_index(index: usize, removals: &[usize]) -> Option<usize> {
     })
 }
 
+/// The removals of `log` past the `known` ones; `None` when `log` does not
+/// continue them (a reply overtaken by a newer one).
+pub(crate) fn new_removals(known: &[usize], log: &[usize]) -> Option<Vec<usize>> {
+    log.strip_prefix(known).map(<[usize]>::to_vec)
+}
+
 /// The pending label requests, whether a task is draining them and the
 /// classes removed so far. `try_*` throughout: requests are queued and
 /// drained after awaits, when the editor may already be gone.
@@ -128,9 +136,10 @@ pub(crate) fn rebase_index(index: usize, removals: &[usize]) -> Option<usize> {
 pub(crate) struct LabelQueue {
     ops: StoredValue<VecDeque<LabelOp>>,
     busy: StoredValue<bool>,
-    /// The index of every successful class removal, in order; its length is
-    /// the current numbering's epoch.
-    removed: StoredValue<Vec<usize>>,
+    /// The dataset's class removals, in order, up to the class list on
+    /// screen; the length is that numbering's epoch. `None` until a class
+    /// list was read.
+    removed: StoredValue<Option<Vec<usize>>>,
 }
 
 impl LabelQueue {
@@ -138,26 +147,49 @@ impl LabelQueue {
         Self {
             ops: StoredValue::new(VecDeque::new()),
             busy: StoredValue::new(false),
-            removed: StoredValue::new(Vec::new()),
+            removed: StoredValue::new(None),
         }
     }
 
     /// The current class numbering (captured into every request that names
     /// classes).
     pub(crate) fn epoch(self) -> usize {
-        self.removed.try_with_value(Vec::len).unwrap_or(0)
+        self.removed().len()
     }
 
-    /// The class at `index` was removed on the server.
-    pub(crate) fn record_removal(self, index: usize) {
-        let _ = self.removed.try_update_value(|r| r.push(index));
+    /// The removals behind the class list on screen.
+    pub(crate) fn removed(self) -> Vec<usize> {
+        self.removed.try_get_value().flatten().unwrap_or_default()
+    }
+
+    /// Whether labels the server numbered at `revision` need a newer class
+    /// list than the one on screen to be shown.
+    pub(crate) fn behind(self, revision: usize) -> bool {
+        match self.removed.try_get_value().flatten() {
+            Some(known) => revision > known.len(),
+            None => true,
+        }
+    }
+
+    /// The server's class list comes with the removals `log`: the ones that
+    /// are new to the list on screen (none for the first list read), or
+    /// `None` when the list on screen is newer.
+    pub(crate) fn adopt(self, log: Vec<usize>) -> Option<Vec<usize>> {
+        self.removed
+            .try_update_value(|known| {
+                let new = match known {
+                    None => Vec::new(),
+                    Some(known) => new_removals(known, &log)?,
+                };
+                *known = Some(log);
+                Some(new)
+            })
+            .flatten()
     }
 
     /// The removals since `epoch`, in order.
-    fn removals_since(self, epoch: usize) -> Vec<usize> {
-        self.removed
-            .try_with_value(|r| r.get(epoch..).map(<[usize]>::to_vec).unwrap_or_default())
-            .unwrap_or_default()
+    pub(crate) fn removals_since(self, epoch: usize) -> Vec<usize> {
+        self.removed().get(epoch..).map(<[usize]>::to_vec).unwrap_or_default()
     }
 
     /// `write` on the current class numbering.

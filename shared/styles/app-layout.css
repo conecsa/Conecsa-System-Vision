@@ -164,6 +164,90 @@
     background: #0f1720;
   }
 
+  /* ── Hub: a device's stream on its own ────────────────────────────────────
+     The processed video fills the window; a classifier's result sits in a
+     strip under it. The only control is the close button, dim until pointed
+     at or focused so it stays out of the picture on a monitoring screen. */
+  .hub-stream {
+    height: 100%;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    background: #0f1720;
+  }
+
+  .hub-stream-stage {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+  }
+
+  /* The proxy's stream page. It takes no pointer input, so a click never
+     moves the keyboard focus (and Escape) into the frame. */
+  .hub-stream-frame {
+    width: 100%;
+    height: 100%;
+    border: 0;
+    pointer-events: none;
+  }
+
+  .hub-stream-exit {
+    position: absolute;
+    top: 0.75rem;
+    right: 0.75rem;
+    z-index: 20;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 44px;
+    min-height: 44px;
+    border-radius: 0.5rem;
+    border: 1px solid var(--border-subtle);
+    background: var(--surface-panel);
+    color: var(--text-strong);
+    opacity: 0.35;
+    transition: opacity 150ms ease;
+  }
+
+  .hub-stream-exit:hover,
+  .hub-stream-exit:focus-visible {
+    opacity: 1;
+  }
+
+  .hub-stream-result {
+    flex-shrink: 0;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 0.5rem 2rem;
+    padding: 0.75rem 1.25rem;
+    border-top: 1px solid var(--border-subtle);
+    background: var(--surface-panel);
+    color: var(--text-strong);
+  }
+
+  .hub-stream-result-row {
+    display: flex;
+    align-items: baseline;
+    gap: 0.5rem;
+    font-size: 1.5rem;
+    font-weight: 600;
+  }
+
+  .hub-stream-result-none {
+    color: var(--text-muted);
+  }
+
+  .hub-stream-result-camera {
+    font-size: 1rem;
+    font-weight: 400;
+    color: var(--text-muted);
+  }
+
   .panel-header {
     display: flex;
     justify-content: space-between;

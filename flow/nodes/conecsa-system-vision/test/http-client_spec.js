@@ -4,7 +4,7 @@
 
 "use strict";
 const http = require("http");
-const { request, subscribeSSE, inferenceBaseUrl, normalizeTarget } = require("../lib/http-client");
+const { request, subscribeSSE, subscribeShared, inferenceBaseUrl, normalizeTarget } = require("../lib/http-client");
 const { startMockHub } = require("./_mock-hub");
 
 /** Start a throwaway HTTP server on an ephemeral port; resolves with {url, close}. */
@@ -57,6 +57,35 @@ describe("inferenceBaseUrl", () => {
 });
 
 describe("request", () => {
+  // Two, three and four bytes in UTF-8.
+  test.each(["é", "€", "😀"])("a reply split inside %s arrives intact", async (char) => {
+    const text = `a${char}b`;
+    const split = async (status, body, at) => {
+      const bytes = Buffer.from(JSON.stringify(body));
+      const server = await startServer((req, res) => {
+        res.statusCode = status;
+        res.write(bytes.subarray(0, at));
+        // Later, so the halves arrive as two chunks.
+        setTimeout(() => res.end(bytes.subarray(at)), 20);
+      });
+      try {
+        return await new Promise((resolve) =>
+          request(server.url, "GET", "/", null, (err, b) => resolve(err ? err.message : b))
+        );
+      } finally {
+        await server.close();
+      }
+    };
+    const width = Buffer.byteLength(char);
+    for (let at = 1; at < width; at++) {
+      const start = (body) => Buffer.from(JSON.stringify(body)).indexOf(char);
+      const ok = { name: text };
+      expect(await split(200, ok, start(ok) + at)).toEqual(ok);
+      const bad = { error: text };
+      expect(await split(500, bad, start(bad) + at)).toBe(`HTTP 500: ${text}`);
+    }
+  });
+
   test("GET parses the JSON response body", async () => {
     const server = await startServer((req, res) => {
       res.setHeader("Content-Type", "application/json");
@@ -199,6 +228,162 @@ describe("subscribeSSE", () => {
     } finally {
       await server.close();
     }
+  });
+});
+
+describe("request — deadline and abort", () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  test("a device that never answers ends in a timeout error, once", async () => {
+    const server = await startServer(() => {}); // accepts, says nothing
+    try {
+      const calls = [];
+      await new Promise((resolve) => {
+        request(server.url, "GET", "/slow", null, (err, body) => {
+          calls.push([err, body]);
+          resolve();
+        }, { timeoutMs: 100 });
+      });
+      await sleep(100);
+      expect(calls).toHaveLength(1);
+      expect(calls[0][0].code).toBe("ETIMEDOUT");
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("an aborted request never calls back", async () => {
+    const held = [];
+    const server = await startServer((req, res) => held.push(res));
+    try {
+      const calls = [];
+      const handle = request(server.url, "GET", "/slow", null, (...args) => calls.push(args));
+      await sleep(100);
+      handle.abort();
+      handle.abort();
+      held.forEach((res) => res.end("{}"));
+      await sleep(100);
+      expect(calls).toHaveLength(0);
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("a prompt answer is delivered and leaves no timer behind", async () => {
+    const server = await startServer((req, res) => res.end('{"ok":true}'));
+    try {
+      const body = await new Promise((resolve, reject) =>
+        request(server.url, "GET", "/x", null, (err, parsed) => (err ? reject(err) : resolve(parsed)), { timeoutMs: 60000 }),
+      );
+      expect(body).toEqual({ ok: true });
+    } finally {
+      await server.close();
+    }
+  });
+});
+
+describe("subscribeShared", () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  // An SSE endpoint that opens with a snapshot and keeps every client.
+  async function sseServer() {
+    const clients = [];
+    const server = await startServer((req, res) => {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write('data: {"type":"state_snapshot","version":1}\n\n');
+      clients.push(res);
+      req.on("close", () => clients.splice(clients.indexOf(res), 1));
+    });
+    return { server, clients, push: (ev) => clients.forEach((c) => c.write("data: " + JSON.stringify(ev) + "\n\n")) };
+  }
+
+  test("any number of subscribers to one target and path share one connection", async () => {
+    const { server, clients, push } = await sseServer();
+    const seen = [[], [], []];
+    const handles = seen.map((events) =>
+      subscribeShared(server.url, "/api/v1/events/stream", { onEvent: (ev) => events.push(ev.type) }),
+    );
+    try {
+      await sleep(150);
+      expect(clients).toHaveLength(1);
+      push({ type: "trigger_changed" });
+      await sleep(100);
+      expect(seen).toEqual(Array(3).fill(["state_snapshot", "trigger_changed"]));
+    } finally {
+      handles.forEach((h) => h.close());
+      await sleep(50);
+      expect(clients).toHaveLength(0);
+      await server.close();
+    }
+  });
+
+  test("a late subscriber is seeded with the snapshot the stream opened with", async () => {
+    const { server, clients, push } = await sseServer();
+    const first = subscribeShared(server.url, "/api/v1/events/stream", { onEvent: () => {} });
+    await sleep(150);
+    push({ type: "gpio_changed" });
+    await sleep(50);
+    const late = [];
+    const second = subscribeShared(server.url, "/api/v1/events/stream", { onEvent: (ev) => late.push(ev.type) });
+    await sleep(50);
+    expect(late).toEqual(["state_snapshot"]);
+    expect(clients).toHaveLength(1);
+    first.close();
+    second.close();
+    await server.close();
+  });
+
+  test("the connection stays open until the last subscriber leaves, then reopens on demand", async () => {
+    const { server, clients } = await sseServer();
+    const a = subscribeShared(server.url, "/api/v1/events/stream", { onEvent: () => {} });
+    const b = subscribeShared(server.url, "/api/v1/events/stream", { onEvent: () => {} });
+    await sleep(150);
+    a.close();
+    a.close(); // closing twice must not release the other subscriber's stream
+    await sleep(50);
+    expect(clients).toHaveLength(1);
+    b.close();
+    await sleep(50);
+    expect(clients).toHaveLength(0);
+    const c = subscribeShared(server.url, "/api/v1/events/stream", { onEvent: () => {} });
+    await sleep(150);
+    expect(clients).toHaveLength(1);
+    c.close();
+    await server.close();
+  });
+
+  test("different paths, targets or credentials do not share", async () => {
+    const { server, clients } = await sseServer();
+    const handles = [
+      subscribeShared(server.url, "/api/v1/events/stream", { onEvent: () => {} }),
+      subscribeShared(server.url, "/api/v1/stats/stream", { onEvent: () => {} }),
+      subscribeShared({ baseUrl: server.url, headers: { "X-Api-Key": "dummy-key" } }, "/api/v1/events/stream", { onEvent: () => {} }),
+    ];
+    await sleep(150);
+    expect(clients).toHaveLength(3);
+    handles.forEach((h) => h.close());
+    await server.close();
+  });
+
+  test("one subscriber's failing handler does not starve the others", async () => {
+    const { server, push } = await sseServer();
+    const errors = [];
+    const good = [];
+    const bad = subscribeShared(server.url, "/api/v1/events/stream", {
+      onEvent: () => {
+        throw new Error("handler bug");
+      },
+      onError: (e) => errors.push(e.message),
+    });
+    const ok = subscribeShared(server.url, "/api/v1/events/stream", { onEvent: (ev) => good.push(ev.type) });
+    await sleep(150);
+    push({ type: "models_changed" });
+    await sleep(100);
+    expect(good).toEqual(["state_snapshot", "models_changed"]);
+    expect(errors.length).toBeGreaterThan(0);
+    bad.close();
+    ok.close();
+    await server.close();
   });
 });
 

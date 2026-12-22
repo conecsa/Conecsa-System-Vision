@@ -138,6 +138,67 @@ The station list in the status is read live (`ALL_STA`) on every call.
 them (matched to the association through the lease's client id) and never
 returns or logs a hardware address or the passphrase.
 
+### Access point on the wired network
+
+A station that only needs the device — a remote camera — is served by the
+isolated subnet above. A station that must also reach the wired network — a
+tablet that writes to a PLC on the LAN the device is cabled to — cannot: the
+agent neither routes nor translates between the access point and the wired
+port, and a start is refused when the two subnets overlap. For such a site
+`AP_WIRED=1` (`agent/wired_ap.py`) makes the device stand between the two
+the way wireless clients are classically put on an Ethernet segment, with
+the kernel's proxy ARP rather than a bridge: with the access-point link
+enslaved to a bridge, the stations' EAPOL frames reach the bridge and never
+the wpa_supplicant socket bound to the link, so no WPA2 handshake completes
+(tried on the bench on 2026-10-22).
+
+The volatile access-point file then gives the radio the wired port's own
+address — in an `[Address]` section with `AddPrefixRoute=false`, so the port
+keeps the subnet — turns on `IPv4ProxyARP` and `IPForward`, keeps the DHCP
+server with its pool inside that subnet (the tenth to the thirtieth address;
+keep them free on the LAN), and adds one `/32` route per pool address so the
+kernel sends to the stations over the radio. The radio answers the stations'
+ARP for LAN hosts, the port answers the LAN's ARP for the stations, and the
+packets are forwarded between the two. The stations and the LAN hosts see
+each other as neighbours on one subnet; the hub reaches the device at its
+wired address from either side. The subnet overlap check does not apply —
+the subnet is shared on purpose — and the wired port must carry a configured
+address (a link-local one is refused, for a restore as well as a start,
+since it would put the stations on a network nobody else is on).
+
+At agent start-up in that mode the wired port's managed file gains
+`IPv4ProxyARP=yes` and `IPForward=ipv4` (`prepare_port`; from the factory
+default when the port had no managed file), as a transaction: unless the
+port still shows an IPv4 address within 15 s the previous file comes back and
+is applied again. The packet filter is the one piece outside networkd. Docker
+keeps the host's `FORWARD` chain on `DROP`, so the image ships a host unit,
+`conecsa-ap-forwarding.service`, that accepts the radio/wired-port pairs in
+`DOCKER-USER` (the chain Docker keeps for the host's own rules and never
+flushes) for as long as the flag file `/var/lib/conecsa/ap-wired` exists.
+The agent writes that flag with the setting and asks systemd to start the
+unit by name — it runs nothing on the host itself — and at boot the unit
+reads the flag on its own, so the rules come back after a reboot with no help
+from the agent. Setting `AP_WIRED` back to `0` and restarting `os-base`
+removes the flag, stops the unit (its rules go with it) and takes the two
+lines off the port again (`release_port`). A host image without the unit is
+reported in the agent's log and the stations then reach the device but
+nothing beyond it.
+
+A wired IP change in that mode (`SetIpConfig` on the wired port, DHCP
+re-applied included) is one operation with the access point. The port's
+managed file is rewritten with the two lines kept, and a running access point
+— whose file carries the port's address, the DHCP pool and the host routes
+chosen when it started — is moved to the port's new address: the agent waits
+up to 15 s for the port to show it (the requested one for a static
+configuration; for DHCP, a lease networkd finished applying and acquired after
+the change, told from the previous one by its acquisition stamp), checks that the
+network can hold the pool, rewrites the access point's file and waits for its
+address and DHCP server. If the port ends up without a configured address or
+the access point cannot follow, the access point's file and the port's
+previous file are put back and the call fails. Stations stay associated
+through a move but must reconnect for a lease in the new subnet. A network too
+small for the pool (it starts at the tenth host) is refused at start as well.
+
 ### GPIO
 
 GPIO uses **BOARD numbering** on the Jetson Orin Nano 40-pin header: pin 7 is

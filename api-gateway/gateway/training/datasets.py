@@ -10,7 +10,15 @@ from flask import Response, request
 from ..grpc_clients import clients, inf, trn
 from ..helpers import _grpc_error as _inference_grpc_error
 from . import training_bp
-from .helpers import _grpc_error, _json, _json_error, _meta_dict, _result
+from .helpers import (
+    _class_revision,
+    _classes_dict,
+    _grpc_error,
+    _json,
+    _json_error,
+    _meta_dict,
+    _result,
+)
 
 
 def _device_task():
@@ -199,6 +207,26 @@ def training_dataset_export(dataset_id):
     )
 
 
+@training_bp.route("/api/v1/training/datasets/<dataset_id>/export/check", methods=["GET"])
+def training_dataset_export_check(dataset_id):
+    """GET /api/v1/training/datasets/<dataset_id>/export/check?shards=N — gateway relay.
+
+    Whether the dataset splits into N shards that can each be trained on: 200,
+    or 400 with the reason.
+    """
+    try:
+        num_shards = int(request.args.get("shards") or "")
+    except ValueError:
+        return _json_error("'shards' must be an integer")
+    if not 2 <= num_shards <= 16:
+        return _json_error("'shards' must be 2 to 16")
+    try:
+        return _result(clients.training.CheckDatasetShards(trn.ShardExportRequest(
+            dataset_id=dataset_id, num_shards=num_shards)))
+    except grpc.RpcError as exc:
+        return _grpc_error(exc)
+
+
 @training_bp.route("/api/v1/training/datasets/<dataset_id>/cover", methods=["PUT"])
 def training_dataset_cover(dataset_id):
     """PUT /api/v1/training/datasets/<dataset_id>/cover — gateway relay."""
@@ -222,7 +250,7 @@ def training_classes(dataset_id):
         c = clients.training.GetClasses(trn.DatasetId(dataset_id=dataset_id))
     except grpc.RpcError as exc:
         return _grpc_error(exc)
-    return _json({"classes": list(c.classes)})
+    return _json(_classes_dict(c))
 
 
 @training_bp.route("/api/v1/training/datasets/<dataset_id>/classes", methods=["POST"])
@@ -235,7 +263,7 @@ def training_class_add(dataset_id):
             trn.ClassName(dataset_id=dataset_id, name=name))
     except grpc.RpcError as exc:
         return _grpc_error(exc)
-    return _json({"classes": list(c.classes)})
+    return _json(_classes_dict(c))
 
 
 @training_bp.route("/api/v1/training/datasets/<dataset_id>/classes/<int:index>",
@@ -243,22 +271,31 @@ def training_class_add(dataset_id):
 def training_class_rename(dataset_id, index):
     """PUT /api/v1/training/datasets/<dataset_id>/classes/<int:index> — gateway relay."""
     body = request.get_json(silent=True) or {}
-    name = body.get("name", "")
+    try:
+        revision = _class_revision(body)
+    except ValueError as exc:
+        return _json_error(str(exc))
     try:
         c = clients.training.RenameClass(
-            trn.ClassEdit(dataset_id=dataset_id, index=index, name=name))
+            trn.ClassEdit(dataset_id=dataset_id, index=index, name=body.get("name", ""),
+                          class_revision=revision))
     except grpc.RpcError as exc:
         return _grpc_error(exc)
-    return _json({"classes": list(c.classes)})
+    return _json(_classes_dict(c))
 
 
 @training_bp.route("/api/v1/training/datasets/<dataset_id>/classes/<int:index>",
                    methods=["DELETE"])
 def training_class_remove(dataset_id, index):
-    """DELETE /api/v1/training/datasets/<dataset_id>/classes/<int:index> — gateway relay."""
+    """DELETE /api/v1/training/datasets/<dataset_id>/classes/<int:index> — gateway relay.
+
+    ``?name=`` is the class the caller means: the removal is refused when
+    another class is at ``index`` by now (a retry after a lost answer).
+    """
     try:
         c = clients.training.RemoveClass(
-            trn.ClassIndex(dataset_id=dataset_id, index=index))
+            trn.ClassIndex(dataset_id=dataset_id, index=index,
+                           expected_name=request.args.get("name", "")))
     except grpc.RpcError as exc:
         return _grpc_error(exc)
-    return _json({"classes": list(c.classes)})
+    return _json(_classes_dict(c))

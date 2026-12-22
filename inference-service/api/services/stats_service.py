@@ -6,7 +6,7 @@
 Statistics service - Manages performance statistics.
 """
 import threading
-from typing import Optional
+from typing import Callable, Optional
 
 from ..models.detection_models import SystemStats
 from .stage_timer import StageTimer
@@ -38,7 +38,8 @@ class StatsService:
         self._update_listener = listener
 
     def update(self, fps: Optional[float] = None, inference_time: Optional[float] = None,
-               detections: Optional[int] = None, increment_frames_with_detections: bool = False):
+               detections: Optional[int] = None, increment_frames_with_detections: bool = False,
+               counts: Optional[Callable[[], bool]] = None):
         """
         Update statistics.
 
@@ -47,8 +48,12 @@ class StatsService:
             inference_time: Inference time in milliseconds
             detections: Number of detections
             increment_frames_with_detections: Whether to increment frames with detections counter
+            counts: Asked under the lock ``reset`` takes; false drops the
+                update (the frame's run ended meanwhile)
         """
         with self._lock:
+            if counts is not None and not counts():
+                return
             if fps is not None:
                 self.stats.fps = fps
 
@@ -65,14 +70,18 @@ class StatsService:
 
     def record_timings(self, finish_ms: Optional[float] = None,
                        encode_ms: Optional[float] = None,
-                       age_ms: Optional[float] = None) -> None:
+                       age_ms: Optional[float] = None,
+                       counts: Optional[Callable[[], bool]] = None) -> None:
         """Add one frame's stage service times (ms); no fan-out of its own.
 
         Called once per frame by stage C (``finish_ms``) and stage D
         (``encode_ms`` and the frame's age at publication); the next
-        ``update`` carries the refreshed summary to listeners.
+        ``update`` carries the refreshed summary to listeners. ``counts`` as in
+        ``update``.
         """
         with self._lock:
+            if counts is not None and not counts():
+                return
             if finish_ms is not None:
                 self._finish.add(finish_ms)
             if encode_ms is not None:

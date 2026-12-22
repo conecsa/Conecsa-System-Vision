@@ -223,27 +223,31 @@ pub(crate) fn labeled_count(images: &[TrainingImageInfo]) -> u32 {
     images.iter().filter(|i| i.labeled).count() as u32
 }
 
-/// Train is enabled with enough images, at least one class and one label.
+/// Train is enabled with enough images, at least one class and two labeled
+/// images: one trains, one validates. The training-service also requires them
+/// to be different photos, which the gallery cannot tell.
 pub(crate) fn can_train(
     image_count: u32,
     labeled: u32,
     min_images: u32,
     has_classes: bool,
 ) -> bool {
-    image_count >= min_images && has_classes && labeled > 0
+    image_count >= min_images && has_classes && labeled >= 2
 }
 
-/// Distinct classes that label at least one image (classification).
-pub(crate) fn labeled_class_count(images: &[TrainingImageInfo]) -> u32 {
+/// Classes (people, in a face dataset) that label at least `min_each` images.
+pub(crate) fn labeled_class_count(images: &[TrainingImageInfo], min_each: usize) -> u32 {
     let mut classes: Vec<u32> = images.iter().filter_map(|i| i.image_class).collect();
     classes.sort_unstable();
-    classes.dedup();
-    classes.len() as u32
+    classes
+        .chunk_by(|a, b| a == b)
+        .filter(|same| same.len() >= min_each)
+        .count() as u32
 }
 
-/// A classifier trains with enough images and labeled images of at least two
-/// classes — one class is nothing to tell apart (the training-service refuses
-/// it too).
+/// A classifier trains with enough images and at least two classes that each
+/// have an image to train and one to validate on — one class is nothing to tell
+/// apart (the training-service refuses it too).
 pub(crate) fn can_train_classify(image_count: u32, min_images: u32, labeled_classes: u32) -> bool {
     image_count >= min_images && labeled_classes >= 2
 }

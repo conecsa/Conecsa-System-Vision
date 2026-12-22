@@ -36,5 +36,8 @@ mod replicate_modal;
 mod train_modal;
 mod training_view;
 
+#[cfg(test)]
+mod tests;
+
 pub use confirm_modal::TrainingConfirmModal;
 pub use training_view::TrainingView;

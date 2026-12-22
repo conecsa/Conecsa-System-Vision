@@ -27,6 +27,11 @@ _TIMEOUT_CONNECT = 30
 # deadline has to outlast the whole state machine, or a slow start is reported
 # as the agent being unavailable while it is still bringing the radio up.
 _TIMEOUT_AP = 60
+# A wired change with the access point on the wired network (AP_WIRED) also
+# moves the running access point: up to 15 s for the port's new address, then
+# 10 s + 10 s for the access point's address and DHCP server, and a restore of
+# the previous file if any of it fails (os-base/agent/network_agent.py).
+_TIMEOUT_IP_CONFIG = 50
 
 # Static pin map (matches os-base/agent/gpio_shm.py); the live trigger pin level is
 # only readable over the GPIO SHM, which stays on the inference side, so the
@@ -82,7 +87,7 @@ def set_network_config(
         gateway=gateway or "",
         dns=dns or [],
     )
-    resp = clients.hardware.SetIpConfig(req, timeout=_TIMEOUT_DEFAULT)
+    resp = clients.hardware.SetIpConfig(req, timeout=_TIMEOUT_IP_CONFIG)
     return {"success": resp.success, "message": resp.message}
 
 

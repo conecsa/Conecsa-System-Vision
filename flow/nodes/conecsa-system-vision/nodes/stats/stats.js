@@ -11,7 +11,7 @@
  */
 module.exports = function (RED) {
   "use strict";
-  const { subscribeSSE } = require("../../lib/http-client");
+  const { subscribeShared } = require("../../lib/http-client");
   const { initNode } = require("../../lib/node-base");
 
   function StatsNode(config) {
@@ -70,7 +70,7 @@ module.exports = function (RED) {
       }
     }
 
-    const stream = subscribeSSE(node.target, "/api/v1/stats/stream", {
+    const stream = subscribeShared(node.target, "/api/v1/stats/stream", {
       onEvent: handleEvent,
       onError: () => {
         node.status({ fill: "red", shape: "ring", text: "error" });

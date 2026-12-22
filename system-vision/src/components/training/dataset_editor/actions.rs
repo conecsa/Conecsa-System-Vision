@@ -13,12 +13,12 @@
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
-use crate::api::{self, LabelBox, LabelPolygon};
+use crate::api::{self, ClassesResponse, LabelBox, LabelPolygon, LabelsResponse};
 use crate::i18n::*;
 use crate::models::Task;
 
 use super::history::LabelSnapshot;
-use super::label_queue::{LabelOp, LabelWrite};
+use super::label_queue::{self, LabelOp, LabelWrite};
 use super::logic::{self, ImageStep};
 use super::state::{EditorState, I18n};
 
@@ -26,7 +26,8 @@ use super::state::{EditorState, I18n};
 
 /// Write an image's labels in the dataset's kind: `boxes` for detection,
 /// `polygons` for segmentation, the `image_class` for classification and for
-/// face recognition (the class is the person).
+/// face recognition (the class is the person). `epoch` is the numbering of
+/// their class ids.
 pub(super) async fn write_labels(
     st: EditorState,
     ds: &str,
@@ -34,16 +35,17 @@ pub(super) async fn write_labels(
     boxes: &[LabelBox],
     polygons: &[LabelPolygon],
     image_class: Option<u32>,
+    epoch: usize,
 ) -> Result<(), String> {
     match st.task {
         Task::Classify | Task::Face => {
-            api::set_training_image_class(ds, image_id, image_class).await?;
+            api::set_training_image_class(ds, image_id, image_class, epoch).await?;
         }
         Task::Segment => {
-            api::set_training_polygons(ds, image_id, polygons).await?;
+            api::set_training_polygons(ds, image_id, polygons, epoch).await?;
         }
         Task::Detect => {
-            api::set_training_labels(ds, image_id, boxes).await?;
+            api::set_training_labels(ds, image_id, boxes, epoch).await?;
         }
     }
     Ok(())
@@ -109,7 +111,11 @@ async fn run_label_op(st: EditorState, locale: Locale, ds: &str, op: LabelOp) ->
             // Captured before a class removal: its ids move like the ones on
             // the server did.
             let w = st.label_queue.rebase_write(w);
-            match write_labels(st, ds, &w.image_id, &w.boxes, &w.polygons, w.image_class).await {
+            let saved = write_labels(
+                st, ds, &w.image_id, &w.boxes, &w.polygons, w.image_class, w.epoch,
+            )
+            .await;
+            match saved {
                 Ok(()) => {
                     if w.notify {
                         st.notices
@@ -125,7 +131,7 @@ async fn run_label_op(st: EditorState, locale: Locale, ds: &str, op: LabelOp) ->
             }
         }
         LabelOp::Load(id) => {
-            match api::get_training_labels(ds, &id).await {
+            match read_labels(st, ds, &id).await {
                 // Another image was opened meanwhile: its own load shows its
                 // labels; these would overwrite them with the wrong image's.
                 Ok(_) if st.images.selected.try_get_untracked().flatten() != Some(id.clone()) => {}
@@ -136,35 +142,90 @@ async fn run_label_op(st: EditorState, locale: Locale, ds: &str, op: LabelOp) ->
             }
             true
         }
-        LabelOp::RemoveClass { index, epoch } => {
+        LabelOp::RemoveClass { index, name, epoch } => {
             // Confirmed against an older list: the class it named may have
             // moved, or already be gone (removed twice).
             let Some(index) = st.label_queue.rebase_index(index, epoch) else {
                 return false;
             };
-            match api::remove_training_class(ds, index).await {
-                Ok(r) => {
-                    st.label_queue.record_removal(index);
-                    let len = r.classes.len();
-                    let _ = st.classes.list.try_set(r.classes);
-                    let _ = st
-                        .classes
-                        .active
-                        .try_update(|c| *c = logic::active_after_remove(*c, index, len));
-                    // The open image's labels move with the server's, edits
-                    // made meanwhile included, in the same step as the list.
-                    st.images.renumber_labels(index);
-                    st.ai.clear_suggestions();
+            match api::remove_training_class(ds, index, &name).await {
+                Ok(mut r) => {
+                    // An older backend keeps no log: this removal is the news.
+                    r.removed.get_or_insert_with(|| {
+                        let mut log = st.label_queue.removed();
+                        log.push(index);
+                        log
+                    });
+                    sync_classes(st, r);
                     true
                 }
-                Err(e) => {
-                    st.notices
-                        .error(td_string!(locale, training::failed_remove_class, err = e));
-                    false
-                }
+                Err(e) => reconcile_removal(st, locale, ds, index, e).await,
             }
         }
     }
+}
+
+/// An image's labels on the class numbering on screen. Labels numbered after a
+/// removal this editor has not heard of need the current class list first;
+/// without it their ids would name the wrong classes, so that is an error.
+async fn read_labels(st: EditorState, ds: &str, id: &str) -> Result<LabelsResponse, String> {
+    let mut r = api::get_training_labels(ds, id).await?;
+    // An older backend does not say: its ids are taken as current.
+    let Some(revision) = r.class_revision else {
+        return Ok(r);
+    };
+    if st.label_queue.behind(revision) {
+        sync_classes(st, api::get_training_classes(ds).await?);
+    }
+    for removed in st.label_queue.removals_since(revision) {
+        label_queue::renumber(&mut r.boxes, &mut r.polygons, &mut r.image_class, removed);
+    }
+    Ok(r)
+}
+
+/// Show the server's class list. When it comes after removals this editor had
+/// not heard of (returned, in order), everything on screen that names classes
+/// moves with it, edits not yet saved included. A list older than the one on
+/// screen is ignored (`None`).
+pub(super) fn sync_classes(st: EditorState, r: ClassesResponse) -> Option<Vec<usize>> {
+    let log = r.removed.unwrap_or_else(|| st.label_queue.removed());
+    let new = st.label_queue.adopt(log)?;
+    let len = r.classes.len();
+    let _ = st.classes.list.try_set(r.classes);
+    for &index in &new {
+        let _ = st
+            .classes
+            .active
+            .try_update(|c| *c = logic::active_after_remove(*c, index, len));
+        st.images.renumber_labels(index);
+    }
+    if !new.is_empty() {
+        st.ai.clear_suggestions();
+    }
+    Some(new)
+}
+
+/// A class removal failed with `err`, perhaps after the server applied it:
+/// only its class list tells. When that cannot be read either, the editor
+/// stays on the numbering it knows and says so with every save, which the
+/// server then moves. True when the counts may have changed.
+async fn reconcile_removal(
+    st: EditorState,
+    locale: Locale,
+    ds: &str,
+    index: usize,
+    err: String,
+) -> bool {
+    let new = match api::get_training_classes(ds).await {
+        Ok(r) => sync_classes(st, r).unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+    // Gone: the answer was lost, not the request (or another client was first).
+    if label_queue::rebase_index(index, &new).is_some() {
+        st.notices
+            .error(td_string!(locale, training::failed_remove_class, err = err));
+    }
+    !new.is_empty()
 }
 
 // ── image selection (autosaves the previous image's labels) ──────────────────
@@ -532,8 +593,10 @@ pub(super) fn class_add(st: EditorState, i18n: I18n) -> Callback<String> {
             let ds = st.dataset_id.get_value();
             match api::add_training_class(&ds, &name).await {
                 Ok(r) => {
-                    let _ = st.classes.active.try_set(r.classes.len().saturating_sub(1));
-                    let _ = st.classes.list.try_set(r.classes);
+                    let added = r.classes.len().saturating_sub(1);
+                    if sync_classes(st, r).is_some() {
+                        let _ = st.classes.active.try_set(added);
+                    }
                 }
                 Err(e) => st
                     .notices
@@ -545,12 +608,13 @@ pub(super) fn class_add(st: EditorState, i18n: I18n) -> Callback<String> {
 
 pub(super) fn class_rename(st: EditorState, i18n: I18n) -> Callback<(usize, String)> {
     Callback::new(move |(index, name): (usize, String)| {
+        let epoch = st.label_queue.epoch();
         let locale = i18n.get_locale_untracked();
         spawn_local(async move {
             let ds = st.dataset_id.get_value();
-            match api::rename_training_class(&ds, index, &name).await {
+            match api::rename_training_class(&ds, index, &name, epoch).await {
                 Ok(r) => {
-                    let _ = st.classes.list.try_set(r.classes);
+                    sync_classes(st, r);
                 }
                 Err(e) => {
                     st.notices
@@ -566,10 +630,13 @@ pub(super) fn class_rename(st: EditorState, i18n: I18n) -> Callback<(usize, Stri
 pub(super) fn class_remove(st: EditorState, i18n: I18n) -> Callback<usize> {
     Callback::new(move |index: usize| {
         let epoch = st.label_queue.epoch();
+        let Some(name) = st.classes.list.with_untracked(|c| c.get(index).cloned()) else {
+            return;
+        };
         queue_labels(
             st,
             i18n.get_locale_untracked(),
-            LabelOp::RemoveClass { index, epoch },
+            LabelOp::RemoveClass { index, name, epoch },
         );
     })
 }

@@ -1,0 +1,27 @@
+[Unit]
+Description=Let the Wi-Fi access point's stations through to the wired port (AP_WIRED)
+# Only once the os-base hardware agent has asked for it: with AP_WIRED=1 the
+# agent writes this flag (and removes it when the setting is gone). See
+# os-base/agent/wired_ap.py and docs/services/os-hardware-agent.md.
+ConditionPathExists=/var/lib/conecsa/ap-wired
+# DOCKER-USER is the chain Docker keeps for the host's own rules; Docker
+# creates it once and never flushes it, so rules placed there survive its
+# restarts. The host's FORWARD policy is DROP whenever Docker turned
+# forwarding on, which is why these rules are needed at all.
+After=docker.service
+Wants=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/iptables -I DOCKER-USER 1 -i wl+ -o en+ -j ACCEPT
+ExecStart=/usr/sbin/iptables -I DOCKER-USER 1 -i en+ -o wl+ -j ACCEPT
+ExecStart=/usr/sbin/iptables -I DOCKER-USER 1 -i wl+ -o eth+ -j ACCEPT
+ExecStart=/usr/sbin/iptables -I DOCKER-USER 1 -i eth+ -o wl+ -j ACCEPT
+ExecStop=-/usr/sbin/iptables -D DOCKER-USER -i wl+ -o en+ -j ACCEPT
+ExecStop=-/usr/sbin/iptables -D DOCKER-USER -i en+ -o wl+ -j ACCEPT
+ExecStop=-/usr/sbin/iptables -D DOCKER-USER -i wl+ -o eth+ -j ACCEPT
+ExecStop=-/usr/sbin/iptables -D DOCKER-USER -i eth+ -o wl+ -j ACCEPT
+
+[Install]
+WantedBy=multi-user.target

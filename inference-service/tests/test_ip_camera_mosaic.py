@@ -175,7 +175,7 @@ class TestFinish:
         service = DetectionService.__new__(DetectionService)
         vars(service).update(postprocessor=recorder, generation=0, buffer_service=None,
                              model_manager=SimpleNamespace(tiling_active=False),
-                             last_detection_result=None)
+                             last_detection_result=None, _result_seq=0)
         return service
 
     def test_an_offset_camera_takes_the_tiled_decode(self):

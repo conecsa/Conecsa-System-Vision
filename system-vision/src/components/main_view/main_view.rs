@@ -12,6 +12,7 @@ use leptos::task::spawn_local;
 use crate::api;
 use crate::app::{check_api_health, refresh_status, SystemStatus};
 use crate::components::application_select::use_application;
+use crate::components::common::reply_order::ReplyOrder;
 use crate::components::configuration::model_conversion::PendingConversion;
 use crate::components::control_panel::ViewMode;
 use crate::components::training::{TrainingConfirmModal, TrainingView};
@@ -75,13 +76,30 @@ pub fn MainView() -> impl IntoView {
     // disables Start Detection like `converting`. The gateway refuses the
     // start (409) in the same states — this is the explanation, not the gate.
     let (training_active, set_training_active) = signal(false);
+    // The dataset that job trains on (empty without one): the gallery marks it.
+    let (training_dataset, set_training_dataset) = signal(String::new());
+    let show_training_job = move |job: api::TrainingJobStatus| {
+        let active = job.is_active();
+        let _ = set_training_active.try_set(active);
+        let _ = set_training_dataset.try_set(if active { job.dataset_id } else { String::new() });
+    };
+    // A read can be answered after a newer event (or read): its state is old.
+    let training_order = StoredValue::new(ReplyOrder::default());
     let refresh_training_active = move || {
+        let Some(request) = training_order.try_update_value(ReplyOrder::ask) else {
+            return;
+        };
         spawn_local(async move {
-            if let Ok(job) = api::get_training_status().await {
-                let _ = set_training_active.try_set(job.is_active());
+            if let Ok(job) = api::get_training_status().await
+                && training_order.try_update_value(|o| o.accept(request)) == Some(true)
+            {
+                show_training_job(job);
             }
         });
     };
+    // Bumped when any client changes a dataset; only the gallery follows it,
+    // so an open editor keeps what is being drawn.
+    let (datasets_refresh, set_datasets_refresh) = signal(0u32);
 
     // Load initial data
     spawn_local(async move {
@@ -170,13 +188,16 @@ pub fn MainView() -> impl IntoView {
                 }
             }
 
-            // Training-job progress: only the active/idle flip matters here
-            // (the training page reads the full job itself). Matched on the
+            // Training-job progress: only whether one runs, and on which
+            // dataset, matters here (the editor reads the full job itself). Matched on the
             // type: the `training` key is shared with other training-service
             // events whose payload is not a job.
             if event.event_type == "training_progress" {
                 match serde_json::from_value::<api::TrainingJobStatus>(event.data.clone()) {
-                    Ok(job) => set_training_active.set(job.is_active()),
+                    Ok(job) => {
+                        let _ = training_order.try_update_value(ReplyOrder::pushed);
+                        show_training_job(job);
+                    }
                     Err(e) => leptos::logging::error!("Failed to parse training event: {}", e),
                 }
             }
@@ -207,6 +228,10 @@ pub fn MainView() -> impl IntoView {
 
             if is_snapshot || has_key("classes") || has_key("areas") {
                 set_model_refresh.update(|n| *n = n.wrapping_add(1));
+            }
+
+            if is_snapshot || has_key("datasets") || has_key("dataset") {
+                set_datasets_refresh.update(|n| *n = n.wrapping_add(1));
             }
 
             if is_snapshot || has_key("camera") {
@@ -315,6 +340,8 @@ pub fn MainView() -> impl IntoView {
         {move || if is_training.get() {
             view! {
                 <TrainingView
+                    datasets_refresh=datasets_refresh
+                    training_dataset=training_dataset
                     set_current_view=set_current_view
                     set_pending_conversion=set_pending_conversion
                 />

@@ -25,7 +25,6 @@ import logging
 import os
 import sqlite3
 import threading
-import time
 from typing import Optional
 
 from conecsa_common import BoundedSqliteQueue
@@ -78,7 +77,7 @@ class AuditBuffer(BoundedSqliteQueue):
         """Append one action. Never raises."""
         if self._disabled:
             return
-        captured_at = time.time() if captured_at is None else captured_at
+        captured_at = self._wall() if captured_at is None else captured_at
         # Encoded length, not character count: names and dataset titles are
         # written in Portuguese and Spanish, where a character is often two
         # bytes, and the ring cap is a promise about disk.
@@ -88,13 +87,14 @@ class AuditBuffer(BoundedSqliteQueue):
             if self._disabled:
                 return
             try:
+                boot, mono = self._capture_stamp()
                 self._db().execute(
                     "INSERT INTO audit_events"
                     " (captured_at, username, role, event, detail, source_ip,"
-                    "  outcome, size_bytes)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    "  outcome, size_bytes, boot_id, captured_mono)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (captured_at, username, role, event, detail, source_ip,
-                     outcome, size),
+                     outcome, size, boot, mono),
                 )
                 self._db().commit()
                 self._count += 1

@@ -120,12 +120,12 @@ pub(super) fn DatasetEditor(
     let min_images = st.training.min_images;
     let can_train = Signal::derive(move || {
         if face {
-            logic::can_train_face(logic::labeled_class_count(&st.images.list.get()))
+            logic::can_train_face(logic::labeled_class_count(&st.images.list.get(), 1))
         } else if classify {
             logic::can_train_classify(
                 image_count.get(),
                 min_images.get(),
-                logic::labeled_class_count(&st.images.list.get()),
+                logic::labeled_class_count(&st.images.list.get(), 2),
             )
         } else {
             logic::can_train(

@@ -9,7 +9,7 @@
  */
 module.exports = function (RED) {
   "use strict";
-  const { request, subscribeSSE } = require("../../lib/http-client");
+  const { request, subscribeShared } = require("../../lib/http-client");
   const { initNode } = require("../../lib/node-base");
 
   function DetectionModelsNode(config) {
@@ -44,7 +44,7 @@ module.exports = function (RED) {
       });
     }
 
-    const eventStream = subscribeSSE(node.target, "/api/v1/events/stream", {
+    const eventStream = subscribeShared(node.target, "/api/v1/events/stream", {
       onEvent: (event) => {
         const keys = Array.isArray(event.keys) ? event.keys : [];
         const relevant =

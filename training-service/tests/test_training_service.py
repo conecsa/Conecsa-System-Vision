@@ -8,6 +8,7 @@ The trainer subprocess itself is not exercised: ``_run`` is stubbed out so
 ``start()`` stops at the state transition it owns (validation, single-job
 lock, dataset freezing).
 """
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -227,6 +228,33 @@ class TestStart:
         sam.unload = lambda: None
         assert svc.start("d1", "my-model").status == "preparing"
 
+    @pytest.mark.parametrize("requested, used", [({}, 10), ({"patience": 0}, 10),
+                                                 ({"patience": 120}, 120)])
+    def test_a_federated_round_trains_with_the_patience_it_was_given(
+            self, config, dataset, monkeypatch, requested, used):
+        import service.training_service as ts
+        svc = TrainingService(
+            config, FakeRegistry(dataset),  # pyright: ignore[reportArgumentType]
+            weights_store=SimpleNamespace(  # pyright: ignore[reportArgumentType]
+                stash_file=lambda *a, **k: "w-1"))
+        started = []
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(TrainingService, "_run",
+                       lambda self, *a, **k: started.append((a, k)))
+            svc.start("d1", "", epochs=200, federated=True, **requested)
+            for _ in range(100):
+                if started:
+                    break
+                time.sleep(0.01)
+        launched = []
+        monkeypatch.setattr(ts.subprocess, "Popen",
+                            lambda cmd, **k: launched.append(cmd) or FakeProcess())
+        (args, kwargs), = started
+        svc._run(*args, **kwargs)
+        (cmd,) = launched
+        assert cmd[cmd.index("--patience") + 1] == str(used)
+        assert cmd[cmd.index("--epochs") + 1] == "200"
+
 
 class TestTrainerArgv:
     def test_default_argv_matches_the_640_contract(self, config):
@@ -268,7 +296,7 @@ class FakeProcess:
         self.returncode = 0
         self.pid = 4242
 
-    def poll(self):
+    def poll(self) -> "int | None":
         return 0
 
     def wait(self):
@@ -386,6 +414,203 @@ class TestRun:
         svc._run(job_id, epochs=1, batch=4, patience=10, weights_path="/w.pt")
         assert not (tmp_path / "runs" / job_id / "dataset").exists()
         assert (tmp_path / "runs" / job_id / "weights" / "best.pt").exists()
+
+
+class TestCancel:
+    """A canceled job never launches the trainer and always frees its dataset."""
+
+    @pytest.fixture
+    def started(self, config, dataset, monkeypatch):
+        """A job in ``preparing`` whose worker the test runs itself."""
+        import service.training_service as ts
+        svc = TrainingService(config, FakeRegistry(dataset))  # pyright: ignore[reportArgumentType]
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(TrainingService, "_run", lambda self, *a, **k: None)
+            svc.start("d1", "my-model")
+        launched = []
+        monkeypatch.setattr(ts.subprocess, "Popen",
+                            lambda cmd, **k: launched.append(cmd) or FakeProcess())
+        monkeypatch.setattr(TrainingService, "_upload_best",
+                            lambda self, best: pytest.fail("a canceled job uploaded a model"))
+        return svc, launched
+
+    def _run(self, svc, **kwargs):
+        svc._run(svc.get_job().job_id, epochs=1, batch=4, patience=10,
+                 weights_path="/w.pt", **kwargs)
+
+    def test_canceled_before_the_worker_starts(self, started, dataset):
+        svc, launched = started
+        assert svc.cancel() is True
+        self._run(svc)
+        assert svc.get_job().status == "canceled"
+        assert launched == [] and dataset.split_calls == [] and dataset.frozen is False
+
+    def test_canceled_while_the_base_weights_are_fetched(self, started, dataset, monkeypatch):
+        import service.training_service as ts
+        svc, launched = started
+        monkeypatch.setattr(ts, "fetch_weights", lambda *a: svc.cancel() and "/base.pt")
+        self._run(svc, base_model="Teste.engine")
+        assert svc.get_job().status == "canceled"
+        assert launched == [] and dataset.split_calls == [] and dataset.frozen is False
+
+    def test_canceled_while_the_split_is_built(self, started, dataset, monkeypatch):
+        svc, launched = started
+        build = dataset.build_split
+        monkeypatch.setattr(dataset, "build_split",
+                            lambda job_id, **k: svc.cancel() and build(job_id, **k))
+        self._run(svc)
+        assert svc.get_job().status == "canceled"
+        assert launched == [] and dataset.frozen is False
+
+    def test_canceled_right_before_the_launch(self, started, dataset, monkeypatch):
+        import service.training_service as ts
+        svc, launched = started
+        argv = ts.build_trainer_argv
+        monkeypatch.setattr(ts, "build_trainer_argv",
+                            lambda *a, **k: svc.cancel() and argv(*a, **k))
+        self._run(svc)
+        assert svc.get_job().status == "canceled"
+        assert launched == [] and dataset.frozen is False
+
+    def test_a_running_trainer_is_terminated(self, started, dataset, monkeypatch):
+        import service.training_service as ts
+        svc, _ = started
+        signals = []
+
+        class Running(FakeProcess):
+            """Runs until canceled, then exits on the signal."""
+
+            def __init__(self):
+                super().__init__()
+                self.returncode = -15
+                self.stdout = self._until_canceled()
+
+            def _until_canceled(self):
+                assert svc.cancel() is True
+                yield ""
+
+            def poll(self):
+                return None if not signals else -15
+
+        monkeypatch.setattr(ts.subprocess, "Popen", lambda *a, **k: Running())
+        monkeypatch.setattr(ts.os, "getpgid", lambda pid: pid)
+        monkeypatch.setattr(ts.os, "killpg", lambda pgid, sig: signals.append((pgid, sig)))
+        self._run(svc)
+        assert signals == [(4242, ts.signal.SIGTERM)]
+        assert svc.get_job().status == "canceled" and dataset.frozen is False
+
+
+class TestRestartOnTheTerminalEvent:
+    """A client may start the next job the moment one ends."""
+
+    @pytest.mark.parametrize("federated", [True, False])
+    def test_a_cancel_while_the_result_is_stored_is_refused(
+            self, config, dataset, monkeypatch, federated):
+        # Regression: it was acknowledged and the job then ended "done".
+        import service.training_service as ts
+        answers = []
+
+        def store(*_args, **_kwargs):
+            answers.append(svc.cancel())
+            return "stored-1"
+
+        svc = TrainingService(
+            config, FakeRegistry(dataset),  # pyright: ignore[reportArgumentType]
+            weights_store=SimpleNamespace(  # pyright: ignore[reportArgumentType]
+                stash_file=store))
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(TrainingService, "_run", lambda self, *a, **k: None)
+            svc.start("d1", "my-model", federated=federated)
+        monkeypatch.setattr(ts.subprocess, "Popen", lambda *a, **k: FakeProcess())
+        monkeypatch.setattr(TrainingService, "_upload_best", store)
+        svc._run(svc.get_job().job_id, epochs=1, batch=4, patience=10, weights_path="/w.pt")
+        assert answers == [False]
+        assert svc.get_job().status == "done"
+
+    @pytest.mark.parametrize("ending, accepted", [
+        ("done", False), ("failed", False), ("canceled", True)])
+    def test_a_cancel_during_the_cleanup_matches_the_end(
+            self, config, dataset, monkeypatch, ending, accepted):
+        import service.training_service as ts
+        svc = TrainingService(config, FakeRegistry(dataset))  # pyright: ignore[reportArgumentType]
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(TrainingService, "_run", lambda self, *a, **k: None)
+            svc.start("d1", "my-model")
+        monkeypatch.setattr(ts.subprocess, "Popen", lambda *a, **k: FakeProcess())
+
+        def upload(_self, _best):
+            if ending == "failed":
+                raise RuntimeError("upload refused")
+            return "conv-1"
+
+        monkeypatch.setattr(TrainingService, "_upload_best", upload)
+        if ending == "canceled":
+            assert svc.cancel() is True
+        answers = []
+        release = svc._registry.release
+        monkeypatch.setattr(svc._registry, "release",
+                            lambda ds: answers.append(svc.cancel()) or release(ds))
+        svc._run(svc.get_job().job_id, epochs=1, batch=4, patience=10, weights_path="/w.pt")
+        assert answers == [accepted]
+        assert svc.get_job().status == ending
+
+    @pytest.mark.parametrize("ending", ["done", "failed", "canceled"])
+    def test_the_next_job_keeps_its_own_dataset_and_process(self, config, monkeypatch, ending):
+        import service.training_service as ts
+        datasets = {"d1": FakeDataset(), "d2": FakeDataset()}
+
+        class Registry(FakeRegistry):
+            """One lock state per dataset."""
+
+            def get(self, dataset_id):
+                return datasets[dataset_id]
+
+            def freeze(self, dataset_id):
+                self._dataset = datasets[dataset_id]
+                return super().freeze(dataset_id)
+
+        # Starts the next job from inside the terminal notification, noting
+        # whether the ended one still held its dataset.
+        seen = []
+
+        def publish(_type, keys, data):
+            if data["status"] != ending or seen:
+                return
+            seen.append(datasets["d1"].frozen)
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setattr(TrainingService, "_run", lambda self, *a, **k: None)
+                svc.start("d2", "next-model")
+
+        svc = TrainingService(config, Registry(None),  # pyright: ignore[reportArgumentType]
+                              event_service=SimpleNamespace(publish=publish))
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(TrainingService, "_run", lambda self, *a, **k: None)
+            svc.start("d1", "my-model")
+        monkeypatch.setattr(ts.subprocess, "Popen", lambda *a, **k: FakeProcess())
+
+        def upload(_self, _best):
+            if ending == "failed":
+                raise RuntimeError("upload refused")
+            return "conv-1"
+
+        monkeypatch.setattr(TrainingService, "_upload_best", upload)
+        if ending == "canceled":
+            svc.cancel()
+        svc._run(svc.get_job().job_id, epochs=1, batch=4, patience=10, weights_path="/w.pt")
+
+        assert seen == [False], "the ended job still held its dataset"
+        job = svc.get_job()
+        assert (job.dataset_id, job.status, job.error) == ("d2", "preparing", "")
+        assert svc._job_dataset is datasets["d2"] and datasets["d2"].frozen is True
+        assert svc.cancel() is True
+
+    def test_a_late_update_never_reaches_the_next_job(self, svc):
+        old = svc.start("d1", "my-model").job_id
+        svc._set(status="done")
+        svc._registry.release(svc._job_dataset)
+        svc.start("d1", "next-model")
+        svc._set(job_id=old, message="late")
+        assert svc.get_job().message != "late"
 
 
 class TestEpochHistory:

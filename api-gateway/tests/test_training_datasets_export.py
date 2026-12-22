@@ -67,3 +67,19 @@ def test_an_empty_export_is_still_a_200(client, monkeypatch):
     _wire(monkeypatch, chunks=[])
     resp = client.get("/api/v1/training/datasets/d1/export")
     assert resp.status_code == 200 and resp.get_data() == b""
+
+
+@pytest.mark.parametrize("success, status", [(True, 200), (False, 400)])
+def test_the_shard_check_relays_the_verdict(client, monkeypatch, success, status):
+    asked = []
+    monkeypatch.setattr(datasets, "clients", SimpleNamespace(training=SimpleNamespace(
+        CheckDatasetShards=lambda r: asked.append((r.dataset_id, r.num_shards))
+        or trn_pb.Result(success=success, message="why"))))
+    resp = client.get("/api/v1/training/datasets/d1/export/check?shards=3")
+    assert resp.status_code == status and asked == [("d1", 3)]
+    assert "why" in resp.get_json().values()
+
+
+@pytest.mark.parametrize("query", ["", "?shards=x", "?shards=1", "?shards=17", "?shards=-1"])
+def test_a_shard_check_needs_a_valid_count(client, query):
+    assert client.get(f"/api/v1/training/datasets/d1/export/check{query}").status_code == 400

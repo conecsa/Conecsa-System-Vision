@@ -3,10 +3,12 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 """Unit tests for DatasetRegistry lifecycle (create/list/get/delete)."""
+from types import SimpleNamespace
+
 import pytest
 from service.config import Config
 from service.dataset_registry import DatasetRegistry
-from service.dataset_service import DatasetError
+from service.dataset_service import DatasetError, DatasetService
 
 
 @pytest.fixture
@@ -55,6 +57,47 @@ class TestRenameDelete:
         meta = registry.create("Doomed")
         registry.delete(meta["dataset_id"])
         assert registry.list() == []
+
+    def test_a_rename_that_lost_the_race_to_a_delete_does_not_resurrect_the_dataset(
+            self, registry, tmp_path):
+        # The rename fetched its handle, then the delete ran to completion.
+        meta = registry.create("Doomed")
+        handle = registry.get(meta["dataset_id"])
+        registry.delete(meta["dataset_id"])
+
+        with pytest.raises(DatasetError, match="not found"):
+            handle.rename("Back from the dead")
+        root = tmp_path / "datasets" / meta["dataset_id"]
+        assert not root.exists()
+
+        cfg = Config()
+        cfg.DATA_DIR = str(tmp_path)
+        assert DatasetRegistry(cfg, event_service=None).list() == []
+
+    def test_every_write_through_a_deleted_handle_is_refused(self, registry, tmp_path):
+        meta = registry.create("Doomed")
+        handle = registry.get(meta["dataset_id"])
+        registry.delete(meta["dataset_id"])
+        for write in (lambda: handle.write_meta("x"), lambda: handle._save_classes(["a"]),
+                      lambda: handle.add_image(b"jpeg"), lambda: handle.set_cover("ab")):
+            with pytest.raises(DatasetError):
+                write()
+        assert not (tmp_path / "datasets" / meta["dataset_id"]).exists()
+
+    def test_a_delete_waits_for_a_write_in_flight(self, registry, tmp_path):
+        import threading
+        meta = registry.create("Busy")
+        handle = registry.get(meta["dataset_id"])
+        done = threading.Event()
+        with handle.exclusive():  # a write holds the dataset
+            worker = threading.Thread(
+                target=lambda: (registry.delete(meta["dataset_id"]), done.set()))
+            worker.start()
+            assert not done.wait(0.2), "the delete ran under a write in flight"
+            handle.rename("Renamed first")
+        worker.join(5.0)
+        assert done.is_set() and registry.list() == []
+        assert not (tmp_path / "datasets" / meta["dataset_id"]).exists()
 
     def test_delete_unknown_raises(self, registry):
         with pytest.raises(DatasetError):
@@ -286,3 +329,106 @@ class TestFreezeDeleteRace:
         # sweep is a no-op by making the tombstone a regular dot-dir first.
         again = DatasetRegistry(registry._config, event_service=None)
         assert again.list() == []
+
+
+class TestImportPublication:
+    """An import becomes visible in one rename, metadata included; an
+    interrupted one leaves only a staging directory, reclaimed at start."""
+
+    def _zip(self, tmp_path):
+        import zipfile
+
+        import cv2
+        import numpy as np
+        zip_path = tmp_path / "upload.zip"
+        ok, buf = cv2.imencode(".jpg", np.zeros((8, 8, 3), dtype=np.uint8))
+        assert ok
+        with zipfile.ZipFile(zip_path, "w") as z:
+            z.writestr("data.yaml", "names: [cap]\n")
+            z.writestr("images/a.jpg", buf.tobytes())
+        return str(zip_path)
+
+    def _fresh(self, tmp_path):
+        cfg = Config()
+        cfg.DATA_DIR = str(tmp_path)
+        return DatasetRegistry(cfg, event_service=None)
+
+    def test_the_published_directory_already_holds_its_metadata(
+            self, registry, tmp_path, monkeypatch):
+        import os
+
+        from service import dataset_registry as mod
+        seen = {}
+        rename = os.rename
+
+        def spying(src, dst):
+            seen["meta_at_publish"] = os.path.isfile(os.path.join(src, "meta.json"))
+            rename(src, dst)
+
+        monkeypatch.setattr(mod.os, "rename", spying)
+        meta = registry.import_zip("Imported", self._zip(tmp_path))
+        assert seen["meta_at_publish"] is True
+        assert meta["name"] == "Imported"
+        assert [d["dataset_id"] for d in self._fresh(tmp_path).list()] == [meta["dataset_id"]]
+
+    def test_a_metadata_failure_leaves_nothing_on_disk(self, registry, tmp_path, monkeypatch):
+        import os
+
+        from service.dataset_service import DatasetService
+
+        def failing(self, *args, **kwargs):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(DatasetService, "write_meta", failing)
+        with pytest.raises(OSError):
+            registry.import_zip("Imported", self._zip(tmp_path))
+        assert os.listdir(tmp_path / "datasets") == []
+        assert registry.list() == []
+
+    def test_an_interrupted_import_is_reclaimed_at_start(self, registry, tmp_path):
+        staging = tmp_path / "datasets" / ".import-11111111-1111-1111-1111-111111111111"
+        (staging / "images").mkdir(parents=True)
+        (staging / "images" / "a.jpg").write_bytes(b"x" * 1024)
+        assert self._fresh(tmp_path).list() == []
+        assert not staging.exists()
+
+
+class TestScanCost:
+    """Label files are read once per summary, and only for the dataset asked about."""
+
+    @pytest.fixture
+    def scans(self, monkeypatch):
+        """Dataset ids in the order their images are listed."""
+        calls = []
+        real = DatasetService.list_images
+
+        def spy(self):
+            calls.append(self.dataset_id)
+            return real(self)
+
+        monkeypatch.setattr(DatasetService, "list_images", spy)
+        return calls
+
+    def test_info_and_meta_list_the_images_once(self, registry, scans):
+        ds = registry.get(registry.create("D1")["dataset_id"])
+        image_id = ds.add_image(b"img").image_id
+        for summary in (ds.info, ds.meta):
+            scans.clear()
+            result = summary()
+            assert (result["image_count"], result["cover_image_id"]) == (1, image_id)
+            assert scans == [ds.dataset_id]
+
+    def test_a_registry_change_never_reads_other_datasets(self, tmp_path, scans):
+        cfg = Config()
+        cfg.DATA_DIR = str(tmp_path)
+        published = []
+        events = SimpleNamespace(
+            publish=lambda _type, keys, data: published.append(set(data["datasets"])))
+        registry = DatasetRegistry(cfg, event_service=events)
+        first = registry.create("D1")["dataset_id"]
+        scans.clear()
+        second = registry.create("D2")["dataset_id"]
+        registry.rename(second, "D2b")
+        registry.delete(second)
+        assert first not in scans
+        assert published == [{first}, {first, second}, {first, second}, {first}]

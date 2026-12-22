@@ -86,8 +86,16 @@ function buildRequest(target, path, extraHeaders) {
  * @param {string} method   - HTTP verb
  * @param {string} path     - e.g. "/api/v1/stats"
  * @param {object|null} body - JSON body (for POST/PUT) or null
- * @param {function} cb     - callback(err, parsedBody)
+ * @param {function} cb     - callback(err, parsedBody); called at most once,
+ *   and never after `abort()`
+ * @param {object} [opts]
+ * @param {number} [opts.timeoutMs] - deadline for the whole exchange
+ *   (default 10 s; 0 disables it). A device that accepts the connection and
+ *   then says nothing must not hold a caller forever.
+ * @returns {{ abort: () => void }} handle that cancels the request silently
  */
+const DEFAULT_REQUEST_TIMEOUT_MS = 10000;
+
 function request(target, method, path, body, cb, opts = {}) {
   const headers = Object.assign({}, opts.headers || {});
   if (body) {
@@ -103,9 +111,26 @@ function request(target, method, path, body, cb, opts = {}) {
     delete options.headers;
   }
 
+  // One outcome per request: the response, an error, the deadline or an
+  // abort — whichever comes first; the rest is dropped.
+  let settled = false;
+  let deadline = null;
+  const done = (err, parsed) => {
+    if (settled) return;
+    settled = true;
+    if (deadline) {
+      clearTimeout(deadline);
+      deadline = null;
+    }
+    cb(err, parsed);
+  };
+
   const req = mod.request(fullUrl, options, (res) => {
     let data = "";
+    // Decoded across chunks: one may end in the middle of a character.
+    res.setEncoding("utf8");
     res.on("data", (chunk) => (data += chunk));
+    res.on("error", done);
     res.on("end", () => {
       let parsed;
       try {
@@ -114,22 +139,47 @@ function request(target, method, path, body, cb, opts = {}) {
         if (res.statusCode >= 400) {
           // An error status with a non-JSON body (nginx page, empty reply):
           // report the status rather than the parse failure.
-          return cb(httpError(res.statusCode, null));
+          return done(httpError(res.statusCode, null));
         }
-        return cb(e);
+        return done(e);
       }
       if (res.statusCode >= 400) {
-        return cb(httpError(res.statusCode, parsed));
+        return done(httpError(res.statusCode, parsed));
       }
-      cb(null, parsed);
+      done(null, parsed);
     });
   });
-  req.on("error", cb);
+  req.on("error", done);
+
+  const timeoutMs = opts.timeoutMs === undefined ? DEFAULT_REQUEST_TIMEOUT_MS : opts.timeoutMs;
+  if (timeoutMs > 0) {
+    // A timer of our own, not the socket's idle timeout: a body that trickles
+    // in forever is as stuck as one that never starts.
+    deadline = setTimeout(() => {
+      deadline = null;
+      const err = new Error(`Request timed out after ${timeoutMs} ms`);
+      err.code = "ETIMEDOUT";
+      done(err);
+      req.destroy();
+    }, timeoutMs);
+  }
 
   if (body) {
     req.write(JSON.stringify(body));
   }
   req.end();
+
+  return {
+    abort() {
+      if (settled) return;
+      settled = true;
+      if (deadline) {
+        clearTimeout(deadline);
+        deadline = null;
+      }
+      req.destroy();
+    },
+  };
 }
 
 function httpError(statusCode, parsed) {
@@ -248,4 +298,86 @@ function subscribeSSE(target, path, { onEvent, onError, reconnectMs = 3000 } = {
   };
 }
 
-module.exports = { request, subscribeSSE, inferenceBaseUrl, normalizeTarget };
+// Open shared subscriptions, keyed by target + path (see subscribeShared).
+const sharedStreams = new Map();
+
+function sharedKey(target, path) {
+  const t = normalizeTarget(target);
+  return JSON.stringify([t.baseUrl, path, t.headers, t.tls]);
+}
+
+/**
+ * Subscribe to an SSE endpoint through one connection per target and path,
+ * shared by every node in the runtime and closed when the last one leaves.
+ *
+ * The gateway serves each open stream on a thread of its own from a fixed
+ * pool, so a flow with a dozen nodes watching the same device must not cost
+ * a dozen threads there: they would compete with the short requests (the
+ * snapshot poll, status, configuration) the same flow depends on.
+ *
+ * Same handlers and handle as `subscribeSSE`. A subscriber that joins an
+ * already-open stream is handed the event that stream opened with — the
+ * gateway's `state_snapshot`, or for a stream of plain payloads (stats) the
+ * latest one — so it seeds its state exactly as on a connection of its own.
+ *
+ * @param {string|object} target - base URL or target object (see normalizeTarget)
+ * @param {string}   path
+ * @param {object}   handlers - { onEvent, onError, reconnectMs }
+ * @returns {{ close: () => void }}
+ */
+function subscribeShared(target, path, { onEvent, onError, reconnectMs } = {}) {
+  const key = sharedKey(target, path);
+  let shared = sharedStreams.get(key);
+  if (!shared) {
+    shared = { subscribers: new Set(), opening: null, latest: null, stream: null };
+    sharedStreams.set(key, shared);
+    const each = (fn) => {
+      // A subscriber may close (or another join) while events are delivered.
+      for (const sub of [...shared.subscribers]) {
+        if (!shared.subscribers.has(sub)) continue;
+        try {
+          fn(sub);
+        } catch (e) {
+          if (sub.onError) sub.onError(e);
+        }
+      }
+    };
+    shared.stream = subscribeSSE(target, path, {
+      reconnectMs,
+      onEvent: (event) => {
+        if (event && event.type === "state_snapshot") shared.opening = event;
+        shared.latest = event;
+        each((sub) => sub.onEvent(event));
+      },
+      onError: (err) => each((sub) => sub.onError && sub.onError(err)),
+    });
+  }
+
+  const subscriber = { onEvent, onError };
+  // What a late joiner missed: the opening snapshot, else the latest payload.
+  const replay = shared.opening || shared.latest;
+  shared.subscribers.add(subscriber);
+  let replayTimer = null;
+  if (replay) {
+    replayTimer = setImmediate(() => {
+      replayTimer = null;
+      if (shared.subscribers.has(subscriber)) onEvent(replay);
+    });
+  }
+
+  return {
+    close() {
+      if (replayTimer) {
+        clearImmediate(replayTimer);
+        replayTimer = null;
+      }
+      if (!shared.subscribers.delete(subscriber)) return;
+      if (shared.subscribers.size === 0) {
+        sharedStreams.delete(key);
+        shared.stream.close();
+      }
+    },
+  };
+}
+
+module.exports = { request, subscribeSSE, subscribeShared, inferenceBaseUrl, normalizeTarget };

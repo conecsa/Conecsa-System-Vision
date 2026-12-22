@@ -2,6 +2,43 @@
 
 ## Unreleased
 
+- **system-status**: interval readings stop with the node. The first reading
+  and a request still out are cancelled when the node is removed or redeployed,
+  and only one reading is out at a time.
+- **all nodes**: accented and other non-ASCII text in a reply is no longer
+  garbled when the network splits it in the middle of a character.
+- **detection**: the snapshot poll no longer outlives the node. The start-up
+  poll and a request still out are cancelled when the node is removed or
+  redeployed, so a late answer cannot emit or repaint the badge; only one
+  poll is out at a time, so a slow device does not stack requests; and every
+  request has a 5 s deadline. `request()` in `lib/http-client.js` gained a
+  `timeoutMs` option (10 s by default) and returns a handle with `abort()`.
+- **all nodes**: nodes that follow a device's event or stats stream
+  (**detection** with *Emit on trigger*, **threshold**, **start-stop**,
+  **detection-models**, **gpio**, **stats**) now share one connection per
+  device and stream instead of opening one each. The device serves every open
+  stream on a thread of its own from a fixed pool, so a flow with many nodes
+  used to compete with its own snapshot polls and configuration calls. The
+  connection opens with the first node and closes with the last; a node that
+  joins later is seeded with the snapshot the stream opened with.
+- **detection**: new *Emit on trigger* option (off by default). With it the
+  node follows the device's event stream and, each time a trigger fires —
+  the camera trigger enabled by the **camera-trigger** node, the hub or the
+  device screen, or the GPIO trigger input (pin 7) going high while GPIO
+  trigger mode is on — emits the inference the device correlated with it,
+  even when the result is the same as before and even when it is empty
+  (`total` 0): one message per trigger, for capture-on-demand flows. Until
+  now an unchanged scene produced nothing in `on-change` mode, because the
+  snapshot carried nothing that told a fresh inference from the frozen one,
+  and nothing announced a GPIO edge at all. The device gives every trigger
+  an id, answers it with the first frame admitted after it and keeps one
+  entry per trigger; the node reads those entries with a cursor, so a result
+  is never paired with the wrong trigger and two triggers in quick
+  succession yield two messages. The message carries `trigger_id`,
+  `trigger_source` (`trigger` or `gpio`) and the frame's `result_seq`. A
+  trigger no frame answered within 5 s is reported on the badge and as a
+  warning (devices from this release on).
+
 - **examples**: new `face-access.json` — two-factor access control on a face
   recognition device: a badge reader (an **inject** node standing in for it)
   and the **detection** node (polled every second) both feed a function node that

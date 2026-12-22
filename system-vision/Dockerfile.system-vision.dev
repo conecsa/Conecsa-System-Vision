@@ -52,8 +52,8 @@ RUN set -eu; arch="$(uname -m)"; \
     rm -f /tmp/trunk.tar.gz; \
     trunk --version
 
-COPY Cargo.toml Cargo.lock /app/
-
+# A workspace of its own, with its own Cargo.lock: the repo-root manifest is
+# not needed (and is absent from the open-source tree).
 COPY system-vision/ ./system-vision/
 
 # Shared Apache-2.0 UI crate (path dependency ../shared/ui-view of system-vision)
@@ -86,9 +86,9 @@ RUN set -eu; arch="$(uname -m)"; \
 
 RUN cd system-vision && tailwindcss -i ../shared/styles/input.css -o ./styles.css --minify
 
-# Build WASM with Trunk — run from system-vision/ so cargo finds its Cargo.toml
-# directly, avoiding the virtual workspace root. dist goes back to /app/dist/.
-RUN cd system-vision && trunk build --release --dist ../dist
+# Build WASM with Trunk, from system-vision/ (its Cargo.toml and Cargo.lock).
+# dist goes back to /app/dist/.
+RUN cd system-vision && trunk build --release --locked --dist ../dist
 
 # Stage 2: Serve with Nginx
 FROM nginx:alpine-slim

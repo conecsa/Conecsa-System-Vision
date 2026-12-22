@@ -114,6 +114,20 @@ also carries `polygons`, its outline as normalized exterior rings, capped at
 64 KiB per snapshot (the smallest rings are left out first and
 `polygons_truncated` says so); see [Segmentation](#segmentation).
 
+**Trigger results**: the snapshot is a latest-value view, so it cannot say
+which frame answers a trigger. Every trigger — an `EnableTrigger` call or a
+rising edge of the GPIO gate — gets an id in a ledger
+(`api/services/trigger_ledger.py`). The first frame that passes the GPIO gate
+after the trigger and is handed to inference carries that id through the
+pipeline; when it finishes, its result becomes the trigger's entry. A frame
+dropped on the way (runtime swap, stalled stage, superseded by a faster lane)
+hands the id to the next frame, and a trigger no frame answered within 5 s
+resolves as `expired`, so every trigger ends in exactly one entry. The
+snapshot reports the ledger position (`trigger_epoch`, `latest_trigger_id`)
+and, when the request carries `after_trigger_id`, the entries resolved after
+that id (`trigger_results`). The last 64 entries are retained; only the
+newest 4 keep their frames.
+
 **Offline detection buffer (store-and-forward)**: the hub's snapshot poll
 (every second) doubles as a hub-is-online heartbeat. Only pulls that arrive
 through the mTLS terminator count: the gateway marks them `hub_pull` from the
@@ -127,8 +141,21 @@ the hub collector uses — to a SQLite ring buffer at
 `/data/detections/buffer.db` (the `conecsa-detections-data` volume, so records
 survive container restarts and reboots). Each record stores the detection
 list, the task that produced it, `captured_at`, and the clean JPEG frame; caps
-are 5 000 records / 1 GB (oldest evicted first, discards logged). The snapshot
-advertises the row count as `pending_backlog`; the hub drains it via the
+are 5 000 records / 1 GB (oldest evicted first, discards logged). Because the
+hub steps the device's wall clock, each record also stores the kernel boot id
+and the monotonic clock of its capture, and a verified hub pull that the
+gateway marks `clock_synced` refreshes that boot's *sync anchor* (a
+monotonic/wall pair taken while the clock is the hub's). The mark is needed
+because the pull proves the hub's identity only: its time arrives on the status
+poll, and a step that was skipped or failed leaves a clock no anchor may be
+taken from. A drained record's `age_s` is then exact within the running boot
+(`clock: monotonic`), reconstructed through the anchor for a record that
+survived a reboot (`anchor`), and only an estimate — flagged `wall` — for a
+boot that never met the hub or a row written before these columns existed
+(`conecsa_common.boot_clock`; the gateway's audit trail shares the mechanism). The snapshot
+advertises the row count as `pending_backlog` and, as `backlog_holds_latest`,
+whether the newest row is the detection set it is showing (offline results are
+sampled, so the current state may be in no row); the hub drains it via the
 `ListBacklog`/`AckBacklog` RPCs (`GET /api/v1/detections/backlog` +
 `POST /api/v1/detections/backlog/ack` through the gateway) and rows are
 deleted **only after the hub acks having persisted them**. A persisted

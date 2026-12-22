@@ -104,10 +104,19 @@ pub fn classify_press(
     }
 }
 
-/// The gesture left after pointer `id` went up with `remaining` pointers still
-/// down: releasing the panning pointer ends the pan, the finger still down
+/// The gesture left after pointer `id` went up with `remaining` tracked
+/// pointers still down. An extra finger, or a pointer reported gone twice, was
+/// not `tracked` and changes nothing. Otherwise releasing the panning pointer ends the pan, the finger still down
 /// after a pinch must not pass through.
-pub fn after_release(g: ViewGesture, id: i32, remaining: usize) -> Option<ViewGesture> {
+pub fn after_release(
+    g: ViewGesture,
+    id: i32,
+    tracked: bool,
+    remaining: usize,
+) -> Option<ViewGesture> {
+    if !tracked {
+        return Some(g);
+    }
     match g {
         ViewGesture::Pan { id: pan_id } if pan_id == id => None,
         ViewGesture::Pan { .. } => Some(g),

@@ -28,15 +28,26 @@ It is the authenticated entry point to the fleet (see
 
 On first run the hub seeds a default `admin` account (forced password change on
 first login); every action requires a login session. Sessions use a **sliding
-12-hour expiry**: every operator action renews the window (the UI's own
-background polling does not count), so an active operator is never signed out
-mid-shift — the session only lapses after 12 hours of inactivity, at which point
+expiry set per user** (12 hours by default; an administrator may set it in
+minutes, or to never expire, on the Users page): every operator action renews
+the window (the UI's own background polling does not count), so an active
+operator is never signed out mid-shift — the session only lapses after that much
+inactivity, at which point
 the UI returns to the login screen automatically with a "session expired" notice
 and an `auth.session_expired` entry in the audit trail (detection collection is
 unaffected; it runs independently of the session). A
 hidden built-in `conecsa` service account also exists (never stored in the
 database), but its sign-in is gated behind the `CONECSA` environment variable
 and **disabled by default**.
+
+An administrator may also choose, in Settings, one account the hub **signs in
+automatically** at start, with no password asked (`auto_login_user` in the hub
+settings file; off by default). It is meant for an unattended station that must
+come back by itself after a power cut: the hub then opens with that account's
+access for whoever is at the computer, so a standard user is the sensible
+choice. The automatic sign-in is audited (`auth.auto_login`), is repeated after
+a session timeout, and is skipped right after a deliberate sign-out so another
+account can enter.
 
 On first setup the hub also generates a private **Certificate Authority**. To
 bring a device under management you **pair** it — one click when it appears under
@@ -123,21 +134,41 @@ Detection changes that happen while the hub is closed or unreachable are not
 lost: the device buffers them on disk (see the
 [inference-service offline buffer](inference-service.md)) and the snapshot
 advertises the pending count. When the collector sees `pending_backlog > 0` it
-drains the backlog first — paging through `/api/v1/detections/backlog` (25
-records per page, trimmed by the device so a page stays within transport
+starts a drain for that device — paging through `/api/v1/detections/backlog`
+(25 records per page, trimmed by the device so a page stays within transport
 limits), inserting each page
 **transactionally into the store** and acking only after the insert commits,
 so the device deletes a record only once the hub has durably persisted it. A
-failed insert or ack simply retries on the next cycle. Each record keeps the
+failed insert or ack simply retries on the next run. The drain runs beside the
+live polls, never in front of them: every device is polled on its own task
+once a second, a drain is a separate task limited to one per device and two
+across the fleet, and a run ends after 40 pages or 20 s, continuing on the
+next poll that still sees a backlog. A device recovering a long backlog over a
+slow link therefore delays neither its own live polls nor any other device's
+— those polls are what keep the devices from deciding the hub is gone and
+starting to buffer. Each record keeps the
 task it was captured under (records outlive an application switch, so the
 device's current task is never used; a record from older firmware has none and
 is stored as a detection record). Each record's
-`received_at` is reconstructed from its device-side capture age
-(`device_now - captured_at`, both from the device's clock, so any absolute
-clock error cancels): the offline window appears spread over real time in the
-Records page, not collapsed at the reconnection instant. The last drained
-record seeds the collector's dedup signature, so the live snapshot that
-matches it is not recorded twice.
+`received_at` is the drain instant minus the record's age, which the device
+reports itself (`age_s`): the offline window appears spread over real time in
+the Records page, not collapsed at the reconnection instant. The age is not a
+difference of two device wall-clock readings — the device has no clock battery
+and the hub steps its clock, so a record buffered before the first sync after
+a boot would come out decades old. The device measures it on its monotonic
+clock within a boot and through a per-boot sync anchor across a reboot (see
+the [inference-service offline buffer](inference-service.md)). When neither
+applies — the record was captured in a boot that never met the hub — the
+wall-clock estimate is kept and the record is stored as `time_uncertain`: the
+Records page shows `≈` beside its time. The audit trail uses the same rule and
+appends `[time uncertain]` to the detail of such an event, so the mark follows
+it into exports and the mirror. Records from firmware that reports no `age_s`
+keep the wall-clock correction, unmarked. While a backlog is pending, the
+snapshot's `backlog_holds_latest` tells the collector whether the buffer's
+newest record is the state it is looking at: if so the state is adopted as the
+dedup signature and not recorded twice (the drain delivers it with its capture
+time); if not — the device samples offline results, so a state can be in no
+record — it is recorded live like any other change.
 
 ### Records → dataset (model improvement)
 
@@ -367,6 +398,16 @@ reachable only by the hub. The hub also appends `?lang=<locale>` to the iframe
 URL, so the embedded device UI opens in the hub's language (see
 [Localization](#localization)).
 
+**Show the stream**, on the same row, shows only the device's processed video in
+full screen, read through the same proxy and without loading the device UI. The
+feed is framed through a small page the proxy serves itself (`/__hub/stream`,
+capability-gated), because the hub page's content security policy admits no
+remote image and the proxy refuses cross-site subresources. A classifier draws
+nothing on its frames, so the hub reads its latest result with a passive
+snapshot request (one that never counts as the collection heartbeat) and shows
+the class under the picture in the class's own color, one entry per camera. The button over the picture
+or **Esc** closes it; the view does not renew the session.
+
 Every forwarded request carries the signed-in operator's identity —
 `X-Conecsa-User`, `X-Conecsa-Role` and `X-Conecsa-Origin-Ip` — which is how
 device-side actions get an actor at all (see [Audit trail](#audit-trail)). The
@@ -443,9 +484,11 @@ device-to-device traffic; the hub ferries opaque `.pt` blobs over the existing
 per-device mTLS channel. The operator picks the source device + dataset,
 optionally a base model (a model on the source device that still holds its
 training checkpoint — `has_weights` in the device model list) to fine-tune
-from, rounds and epochs per round; a confirmation modal warns that **object
-detection stops on the whole fleet** (the same gate as the device UI's
-training entry) and lists the participants.
+from, rounds, epochs per round and the early-stopping patience, which every
+participant applies in every round (`0` leaves it to each device's
+`TRAIN_DEFAULT_PATIENCE`); a confirmation modal warns that **object detection
+stops on the whole fleet** (the same gate as the device UI's training entry)
+and lists the participants.
 
 The hub then runs one federated job at a time through these phases, which the
 page follows live:
@@ -483,8 +526,10 @@ Preflight requires every paired device online (synchronous FedAvg needs all
 participants), at least two of them, every one running the application the
 dataset is labeled for (a segmentation dataset cannot train on a detection
 device), and a dataset large enough that each
-shard still passes the device training gates (≥ 20 images and ≥ 2 labeled per
-shard). On failure or cancel the hub best-effort cancels device jobs
+shard still passes the device training gates (≥ 20 images and ≥ 2 different
+labeled ones per shard). The copies of a photo always stay in one shard, so the
+source device computes the actual split and the run is refused, before any
+device leaves inference, when a shard would fall short. On failure or cancel the hub best-effort cancels device jobs
 and resumes the inference runtimes; stale weight blobs are pruned device-side
 by TTL. See [training-service](training-service.md#federated-training-hub-orchestrated-fedavg)
 for the device-side building blocks.

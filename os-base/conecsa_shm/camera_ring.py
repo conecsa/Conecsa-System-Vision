@@ -16,8 +16,8 @@ Single source of the camera-ring header layout — must match
 Readers are stateless (the caller passes the last seq it saw), so any number of
 consumers fan out from the same segment.
 
-Publication protocol (header version 3, the seqlock of version 2 plus a
-4 KiB config region): ``FRAME_WRITE_SEQ`` is an odd/even
+Publication protocol (header version 4: the seqlock of version 2, a 4 KiB
+config region and the same seqlock on it): ``FRAME_WRITE_SEQ`` is an odd/even
 generation counter (a seqlock). The writer bumps it odd, writes the inactive
 slot and ALL frame metadata (dimensions included), then bumps it even; a
 reader loads the seq (odd → a write is in flight → retry), copies the frame
@@ -26,12 +26,16 @@ two slots a fast producer can lap a slow reader, so the re-check is what
 makes a torn copy detectable. **Memory-order contract:** pure Python has no
 fences; the contract with the Rust writer is aligned 8-byte little-endian
 accesses on aarch64/x86-64 plus this double-read validation — never remove
-the re-check.
+the re-check. The config region runs it the other way round:
+:meth:`CameraRingReader.write_config_bytes` makes ``CONFIG_WRITE_SEQ`` odd,
+writes, and makes it even; the producer takes a copy only when the counter was
+even and did not move.
 """
 import logging
 import mmap
 import os
 import struct
+import threading
 import time
 from typing import Optional, Tuple, Union
 
@@ -45,10 +49,10 @@ logger = logging.getLogger(__name__)
 # Header constants — must match webcam-server/src/webcam_server/shm.rs.
 SHM_MAGIC = 0xC04E5A01
 # Version 2 = the seqlock publication protocol above; version 3 grew the config
-# region to 4 KiB (the IP camera list) and added FORMAT_RAW_BGR. An older
-# producer is rejected at open() so mismatched services fail loudly, not by
-# tearing.
-SHM_VERSION = 3
+# region to 4 KiB (the IP camera list) and added FORMAT_RAW_BGR; version 4
+# made CONFIG_WRITE_SEQ an odd/even counter. An older producer is rejected at
+# open() so mismatched services fail loudly, not by tearing.
+SHM_VERSION = 4
 
 # Torn reads are rare (the writer's window is one memcpy); a handful of
 # retries with a short pause outlasts it without spinning.
@@ -104,6 +108,8 @@ class CameraRingReader:
         # every poll (a producer creates the header right after the file, and
         # a mismatched peer would otherwise flood the journal).
         self._rejected: Optional[Tuple[int, int]] = None
+        # One config publication at a time: the seqlock has a single writer.
+        self._config_lock = threading.Lock()
         self.open()
 
     def open(self) -> None:
@@ -117,15 +123,19 @@ class CameraRingReader:
         try:
             flags = os.O_RDWR if self._writable else os.O_RDONLY
             fd = os.open(self._path, flags)
-            stat = os.fstat(fd)
-            size = stat.st_size
-            if size < HEADER_SIZE:
-                os.close(fd)
-                return
-            access = mmap.ACCESS_WRITE if self._writable else mmap.ACCESS_READ
-            mm = mmap.mmap(fd, size, access=access)
-            os.close(fd)
+            try:
+                stat = os.fstat(fd)
+                size = stat.st_size
+                if size < HEADER_SIZE:
+                    return  # the producer is still creating it
+                access = mmap.ACCESS_WRITE if self._writable else mmap.ACCESS_READ
+                mm = mmap.mmap(fd, size, access=access)
+            finally:
+                os.close(fd)  # a mapping outlives its descriptor
             magic, version = struct.unpack_from("<II", mm, OFF_MAGIC)
+            if magic == 0:
+                mm.close()  # sized, header not written yet
+                return
             if magic != SHM_MAGIC or version != SHM_VERSION:
                 mm.close()
                 identity = (stat.st_dev, stat.st_ino)
@@ -293,10 +303,14 @@ class CameraRingReader:
         if len(payload) > CONFIG_PAYLOAD_MAX:
             logger.error("[camera-shm] config payload too large (%d)", len(payload))
             return False
-        self._mm[OFF_CONFIG_PAYLOAD:OFF_CONFIG_PAYLOAD + len(payload)] = payload
-        struct.pack_into("<I", self._mm, OFF_CONFIG_SIZE, len(payload))
-        cur = struct.unpack_from("<I", self._mm, OFF_CONFIG_WRITE_SEQ)[0]
-        struct.pack_into("<I", self._mm, OFF_CONFIG_WRITE_SEQ, cur + 1)
+        with self._config_lock:
+            # Odd while writing. A counter already odd is a window this
+            # process left open by dying in it: this publication closes it.
+            opened = struct.unpack_from("<I", self._mm, OFF_CONFIG_WRITE_SEQ)[0] | 1
+            struct.pack_into("<I", self._mm, OFF_CONFIG_WRITE_SEQ, opened)
+            self._mm[OFF_CONFIG_PAYLOAD:OFF_CONFIG_PAYLOAD + len(payload)] = payload
+            struct.pack_into("<I", self._mm, OFF_CONFIG_SIZE, len(payload))
+            struct.pack_into("<I", self._mm, OFF_CONFIG_WRITE_SEQ, (opened + 1) & 0xFFFFFFFF)
         return True
 
     def read_health_bytes(self) -> Optional[bytes]:

@@ -217,6 +217,77 @@ class TestOfflineSampling:
         assert buf._count == 2
 
 
+class TestHoldsLatest:
+    """``holds_latest``: is the state the hub finds the buffer's newest record?"""
+
+    def test_the_newest_record_is_recognized(self, tmp_path, clock):
+        buf = make_buffer(tmp_path, clock)
+        go_offline(buf, clock)
+        assert not buf.holds_latest(buffer_mod.signature(dets("cap"), 1, "m"))
+        buf.observe(dets("cap"), 1, "m", RAW, ANNOTATED)
+        buf.observe(dets("bottle"), 1, "m", RAW, ANNOTATED)
+        assert buf.holds_latest(buffer_mod.signature(dets("bottle"), 1, "m"))
+        assert not buf.holds_latest(buffer_mod.signature(dets("cap"), 1, "m"))
+
+    def test_a_state_the_sampling_skipped_is_not_in_the_buffer(self, tmp_path, clock):
+        # Regression: A is recorded, B arrives inside the same sampling
+        # interval and is still the scene when the hub returns. A pending
+        # count of 1 says nothing about B.
+        buf = make_buffer(tmp_path, clock, sample_interval_s=1.0)
+        go_offline(buf, clock)
+        buf.observe(dets("cap"), 1, "m", RAW, ANNOTATED)
+        clock.advance(0.5)
+        buf.observe(dets("bottle"), 1, "m", RAW, ANNOTATED)
+        assert buf.pending_count() == 1
+        assert buf.holds_latest(buffer_mod.signature(dets("cap"), 1, "m"))
+        assert not buf.holds_latest(buffer_mod.signature(dets("bottle"), 1, "m"))
+
+    def test_the_newest_record_is_read_back_after_a_restart(self, tmp_path, clock):
+        buf = make_buffer(tmp_path, clock)
+        go_offline(buf, clock)
+        buf.observe(dets("cap"), 1, "m", RAW, ANNOTATED)
+        buf.observe(dets("bottle", area={"label": "belt"}), 1, "m", RAW, ANNOTATED)
+        reopened = make_buffer(tmp_path, clock)
+        newest = buffer_mod.signature(dets("bottle", area={"label": "belt"}), 1, "m")
+        assert reopened.holds_latest(newest)
+        assert not reopened.holds_latest(buffer_mod.signature(dets("cap"), 1, "m"))
+
+    def test_a_drained_buffer_holds_nothing(self, tmp_path, clock):
+        buf = make_buffer(tmp_path, clock)
+        go_offline(buf, clock)
+        buf.observe(dets("cap"), 1, "m", RAW, ANNOTATED)
+        buf.ack([buf.list_backlog()["records"][-1]["id"]])
+        assert not buf.holds_latest(buffer_mod.signature(dets("cap"), 1, "m"))
+
+    def test_the_snapshot_says_whether_the_drain_will_deliver_it(self, tmp_path, clock):
+        import numpy as np
+        from api.config import Config
+        from api.models.detection_models import Detection, DetectionResult
+        from api.services.detection_service import DetectionService
+
+        def result(name):
+            return DetectionResult(
+                detections=[Detection(0, name, 0.9, bbox=(0, 0, 10, 10), center=(5, 5),
+                                      color="#ff0000")],
+                processed_image=np.zeros((36, 64, 3), np.uint8), inference_time=0.0,
+                num_detections=1, raw_image=None)
+
+        svc = DetectionService(Config())
+        assert svc.detections_snapshot(include_frame=False)["backlog_holds_latest"] is False
+        buf = svc.buffer_service = make_buffer(tmp_path, clock)
+        go_offline(buf, clock)
+        cap = result("cap")
+        buf.observe(svc._snapshot_items(cap, with_polygons=False)[0], 1, "", None, None)
+
+        svc.last_detection_result = cap
+        snap = svc.detections_snapshot(include_frame=False)
+        assert snap["pending_backlog"] == 1 and snap["backlog_holds_latest"] is True
+
+        svc.last_detection_result = result("bottle")  # sampled out, still in frame
+        snap = svc.detections_snapshot(include_frame=False)
+        assert snap["pending_backlog"] == 1 and snap["backlog_holds_latest"] is False
+
+
 class TestBacklogProtocol:
     def _filled(self, tmp_path, clock, n=3):
         buf = make_buffer(tmp_path, clock)
@@ -357,3 +428,54 @@ class TestResilience:
         row = sqlite3.connect(str(tmp_path / "buffer.db")).execute(
             "SELECT value FROM buffer_meta WHERE key = 'hub_seen'").fetchone()
         assert row == ("1",)
+
+
+class TestRecordAge:
+    """Buffered records carry their age on a clock the hub cannot step."""
+
+    def _buffer(self, tmp_path):
+        buf = buffer_mod.DetectionBufferService(
+            db_path=str(tmp_path / "buffer.db"), max_records=100, max_bytes=1 << 20,
+            offline_threshold_s=5.0, clock=lambda: 0.0)
+        readings = {"boot": "boot-1", "mono": 10.0, "wall": 1_000.0}
+        buf._boot_id = lambda: readings["boot"]
+        buf._mono = lambda: readings["mono"]
+        buf._wall = lambda: readings["wall"]
+        return buf, readings
+
+    def test_a_record_buffered_before_the_first_sync_keeps_its_real_age(self, tmp_path):
+        buf, now = self._buffer(tmp_path)
+        buf.note_snapshot_pull()  # the hub was seen once, long ago
+        buf._last_pull = None  # …and is silent now
+        buf.observe([{"class_name": "cap"}], 1, "m.engine", None, None)
+        now["mono"] += 120.0
+        now["wall"] = 1_800_000_000.0  # the hub is back and steps the clock
+        page = buf.list_backlog()
+        [record] = page["records"]
+        assert (round(record["age_s"], 3), record["clock"]) == (120.0, "monotonic")
+        assert page["device_now"] - record["captured_at"] > 1e9
+
+    def test_a_hub_pull_on_a_synced_clock_notes_the_boot_s_sync_anchor(self, tmp_path):
+        buf, now = self._buffer(tmp_path)
+        buf.note_snapshot_pull(clock_synced=True)
+        anchors = buf._db().execute("SELECT boot_id, mono, wall FROM clock_anchors").fetchall()
+        assert anchors == [("boot-1", 10.0, 1_000.0)]
+
+    def test_a_hub_pull_before_the_clock_is_synced_notes_no_anchor(self, tmp_path):
+        # Regression: the pull verifies the hub, not the clock. An anchor from
+        # the unsynchronized clock — kept by the 30 s write interval after the
+        # step — dated a seconds-old record 800,000,003 s back after a reboot.
+        buf, now = self._buffer(tmp_path)
+        buf.note_snapshot_pull()  # wall clock still at its boot value
+        assert buf._db().execute("SELECT COUNT(*) FROM clock_anchors").fetchone()[0] == 0
+        now["mono"] += 2.0
+        now["wall"] = 800_001_002.0  # the status poll stepped the clock
+        buf.note_snapshot_pull(clock_synced=True)  # well inside the interval
+        buf._last_pull = None  # the hub goes silent
+        now["mono"] += 5.0
+        now["wall"] += 5.0
+        buf.observe([{"class_name": "cap"}], 1, "m.engine", None, None)
+        # Reboot: a new boot, monotonic restarts, the wall clock moved on 3 s.
+        now.update(boot="boot-2", mono=1.0, wall=now["wall"] + 3.0)
+        [record] = buf.list_backlog()["records"]
+        assert (round(record["age_s"], 3), record["clock"]) == (3.0, "anchor")

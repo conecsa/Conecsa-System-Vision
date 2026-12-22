@@ -100,6 +100,31 @@ def ipv4_addresses(link: dict) -> list[tuple[str, int]]:
     return out
 
 
+def dhcp4_lease(link: dict) -> tuple[str, int, int] | None:
+    """The link's applied DHCPv4 lease as ``(address, prefix, stamp)``, or ``None``.
+
+    ``stamp`` is the lease's acquisition time (``LeaseTimestampUSec``, on the
+    host's boot clock): a renewed or re-acquired lease carries a new one even
+    when the address is the same, so two reads with different stamps are two
+    leases. The address counts only once networkd finished configuring it.
+    """
+    client = link.get("DHCPv4Client") or {}
+    stamp = (client.get("Lease") or {}).get("LeaseTimestampUSec")
+    if not isinstance(stamp, int) or isinstance(stamp, bool):
+        return None
+    for entry in link.get("Addresses", []) or []:
+        if entry.get("Family") != _AF_INET:
+            continue
+        if str(entry.get("ConfigSource", "")).lower() != "dhcpv4":
+            continue
+        if str(entry.get("ConfigState", "")).lower() != "configured":
+            continue
+        ip = _bytes_to_ipv4(entry.get("Address"))
+        if ip:
+            return ip, int(entry.get("PrefixLength", 32) or 32), stamp
+    return None
+
+
 def parse_ipv4(link: dict) -> dict:
     """Extract IPv4 method/address/prefix/gateway/dns from a DescribeLink dict.
 

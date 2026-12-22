@@ -22,9 +22,10 @@ import sys
 import threading
 import time
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Dict, List, NamedTuple, Optional
+from typing import Deque, Dict, List, NamedTuple, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -296,11 +297,24 @@ def _remove_file_safe(path: str) -> None:
         logger.warning(f"Could not remove {path}: {exc}")
 
 
+_TERMINAL = frozenset({ConversionStatus.DONE, ConversionStatus.FAILED})
+
+# Finished jobs that stay available to ``get_job``: enough for a client that
+# polls the job it started, or reconnects after a while. The service runs for
+# months, so the history must not grow with it.
+_FINISHED_JOBS_KEPT = 20
+
+
 class ConversionService:
-    """Thread-safe async conversion service."""
+    """Thread-safe async conversion service.
+
+    Active jobs are always kept; of the finished ones only the last
+    ``_FINISHED_JOBS_KEPT``, in the order they finished.
+    """
 
     def __init__(self, event_service=None) -> None:
         self._jobs: Dict[str, ConversionJob] = {}
+        self._finished: Deque[str] = deque()
         self._lock = threading.Lock()
         self._event_service = event_service
         self._publication_guard = (
@@ -478,15 +492,14 @@ class ConversionService:
                 f"uploaded as a '{job.task}' model")
 
     def get_job(self, job_id: str) -> Optional[ConversionJob]:
-        """Return a job by id, or ``None`` if unknown."""
+        """Return a job by id, or ``None`` if unknown (or finished long ago)."""
         with self._lock:
             return self._jobs.get(job_id)
 
     def get_active_jobs(self) -> List[ConversionJob]:
         """Return all jobs that have not yet reached a terminal state."""
-        terminal = {ConversionStatus.DONE, ConversionStatus.FAILED}
         with self._lock:
-            return [j for j in self._jobs.values() if j.status not in terminal]
+            return [j for j in self._jobs.values() if j.status not in _TERMINAL]
 
     # ── Internal – conversion steps ──
 
@@ -514,6 +527,10 @@ class ConversionService:
             if engine_filename is not None:
                 job.engine_filename = engine_filename
             event_data = self.to_dict(job)
+            if status in _TERMINAL and job_id not in self._finished:
+                self._finished.append(job_id)
+                while len(self._finished) > _FINISHED_JOBS_KEPT:
+                    del self._jobs[self._finished.popleft()]
         self._publish_event(
             "conversion_changed",
             ["conversion"],

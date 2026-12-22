@@ -76,3 +76,33 @@ class TestPublishOrdering:
         service._publish(b"two", 2)
         service._publish(b"one", 1)
         assert ring.published == [b"two"]
+
+
+class TestFrozenFrame:
+    @pytest.fixture
+    def service(self, pipeline):
+        service, ring = pipeline
+        ring.release.set()
+        return service, ring
+
+    def test_a_late_older_frame_never_becomes_the_frozen_one(self, service):
+        pipeline, ring = service
+        assert pipeline._publish(b"twelve", 12) is True
+        assert pipeline._publish(b"eleven", 11) is False
+        assert pipeline._publish_frozen(13) is True
+        assert ring.published == [b"twelve", b"twelve"]
+
+    def test_a_frame_finished_after_the_gate_closed_is_shown_next(self, service):
+        # Frame 11 was let through and is still being encoded when the gate
+        # closes and frame 12 repeats frame 10.
+        pipeline, ring = service
+        pipeline._publish(b"ten", 10)
+        pipeline._publish_frozen(12)
+        assert pipeline._publish(b"eleven", 11) is False
+        pipeline._publish_frozen(13)
+        assert ring.published == [b"ten", b"ten", b"eleven"]
+
+    def test_nothing_to_repeat_yet(self, service):
+        pipeline, ring = service
+        assert pipeline._publish_frozen(1) is False
+        assert ring.published == []

@@ -461,11 +461,13 @@ builder workspace layout), wasm32 clippy and host unit tests for the manual
 shell and simulators, the wasm suite for `system-vision`, and jest for the Flow
 nodes — generating the Python proto stubs
 first if they are missing. These are the same suites CI runs on a pull request,
-so a green `test.sh` is a green PR.
+so a `test.sh` that passes with nothing skipped is a green PR.
 
 It uses the repo's `.venv` automatically when it exists; set `PYTHON` to override
-the interpreter **pytest** runs under. Missing optional tools (`pyright`,
-`wasm-pack`, `npm`) are warned about and skipped rather than failing the run.
+the interpreter **pytest** runs under. A suite whose tool is missing (`pyright`,
+`wasm-pack`, `npm`) is skipped with a warning, and the summary at the end names
+every suite that did not run. With `CI` set in the environment, a missing tool
+fails the run instead.
 
 !!! warning "`PYTHON` does not apply to pyright"
     Pyright always resolves imports against `./.venv` (see
@@ -479,7 +481,8 @@ SKIP_TYPES=1 ./scripts/test.sh                 # unit tests only, no pyright
 SKIP_WASM=1 SKIP_NODE=1 ./scripts/test.sh      # backend only
 ```
 
-Granular flags: `SKIP_PYTHON`, `SKIP_TYPES`, `SKIP_RUST`, `SKIP_WASM`, `SKIP_NODE`.
+Granular flags: `SKIP_PYTHON`, `SKIP_TYPES`, `SKIP_RUST`, `SKIP_WASM`, `SKIP_NODE`,
+`SKIP_LICENSES`.
 
 To run a single suite directly:
 

@@ -22,7 +22,8 @@
 - **The access point will not start, or is gone**: a refused start answers
   with the reason in `message` (no wired link, subnet overlap, blocked
   channel, no `/run/systemd/network` mount, …) and a failed one leaves the
-  radio back in station mode; an agent restart or a reboot always stops it.
+  radio back in station mode; an agent restart or a reboot brings a
+  started access point back by itself.
   "No 5 GHz channel can start an access point right now" after the agent's
   own scan means the radio runs NVIDIA's stock world-wide channel plan
   (`cat /proc/net/rtl88x2ce/chplan_id_list` prints `0x7F` alone): the Conecsa
@@ -33,6 +34,17 @@
   While it is up the hub reaches the device over the cable only, and a Wi-Fi
   change answers `409`. See the
   [hardware agent](services/os-hardware-agent.md#wi-fi-access-point)
+- **A station on the access point cannot reach the wired network** (a PLC,
+  the hub on the cable): by default the access point is an isolated subnet
+  and the device neither routes nor bridges it. Set `AP_WIRED=1` on
+  `os-base` and restart it; the start then needs the wired port to carry a
+  configured address ("a link-local one does not count"). If the stations
+  get leases and reach the device but nothing beyond it, the host unit
+  `conecsa-ap-forwarding.service` is missing or failed (`systemctl status`
+  on the device; the agent's log says "could not be started"): it ships with
+  the Conecsa image and applies the rules while `/var/lib/conecsa/ap-wired`
+  exists. See
+  [access point on the wired network](services/os-hardware-agent.md#access-point-on-the-wired-network)
 - **"Training model…" / "Converting model…" on the Start button, or
   `POST /api/v1/start` → 409 with a "training/conversion is in progress"
   message**: the single GPU is owned by a training job or a TensorRT engine

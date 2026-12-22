@@ -113,19 +113,53 @@ fn pinch_scales_by_the_distance_ratio_and_follows_the_midpoint() {
         oy: 0.25,
     };
     // Fingers spread from 0.2 apart to 0.4 apart around the same midpoint.
-    let p = v.pinch(((0.4, 0.5), (0.6, 0.5)), ((0.3, 0.5), (0.7, 0.5)));
+    let p = v.pinch(((0.4, 0.5), (0.6, 0.5)), ((0.3, 0.5), (0.7, 0.5)), (400.0, 400.0));
     approx(p.zoom, 4.0);
     let before = under(v, (0.5, 0.5));
     let after = under(p, (0.5, 0.5));
     approx(before.0, after.0);
     approx(before.1, after.1);
     // Same spread, midpoint dragged right by 0.1: the content follows.
-    let q = v.pinch(((0.4, 0.5), (0.6, 0.5)), ((0.5, 0.5), (0.7, 0.5)));
+    let q = v.pinch(((0.4, 0.5), (0.6, 0.5)), ((0.5, 0.5), (0.7, 0.5)), (400.0, 400.0));
     approx(q.zoom, 2.0);
     approx(q.ox, 0.2);
     // Fingers on the same spot never divide by zero.
-    let r = v.pinch(((0.5, 0.5), (0.5, 0.5)), ((0.4, 0.5), (0.6, 0.5)));
+    let r = v.pinch(((0.5, 0.5), (0.5, 0.5)), ((0.4, 0.5), (0.6, 0.5)), (400.0, 400.0));
     approx(r.zoom, 2.0);
+}
+
+#[test]
+fn a_pinch_measures_the_fingers_on_the_screen() {
+    let v = ViewTransform { zoom: 2.0, ox: 0.25, oy: 0.25 };
+    for (w, h) in [(1600.0, 900.0), (900.0, 1600.0)] {
+        let frac = |x: f32, y: f32| (x / w, y / h);
+        // Two fingers `span` px apart at `angle`, around `(cx, cy)`.
+        let pair = |cx: f32, cy: f32, span: f32, angle: f32| {
+            let (dx, dy) = (angle.cos() * span / 2.0, angle.sin() * span / 2.0);
+            (frac(cx - dx, cy - dy), frac(cx + dx, cy + dy))
+        };
+        let (cx, cy) = (w / 2.0, h / 2.0);
+        let flat = pair(cx, cy, 180.0, 0.0);
+
+        // Turning the hand neither zooms nor moves the image.
+        for step in 1..=8 {
+            let turned = pair(cx, cy, 180.0, step as f32 * std::f32::consts::FRAC_PI_8);
+            let p = v.pinch(flat, turned, (w, h));
+            approx(p.zoom, v.zoom);
+            approx(p.ox, v.ox);
+            approx(p.oy, v.oy);
+        }
+        // Spreading does, by the same factor in any direction.
+        for angle in [0.0, 0.7, std::f32::consts::FRAC_PI_2] {
+            let p = v.pinch(pair(cx, cy, 180.0, angle), pair(cx, cy, 270.0, angle), (w, h));
+            approx(p.zoom, 3.0);
+        }
+        // Dragging both follows them.
+        let p = v.pinch(flat, pair(cx + 0.1 * w, cy, 180.0, 0.0), (w, h));
+        approx(p.zoom, 2.0);
+        approx(p.ox, 0.2);
+        approx(p.oy, 0.25);
+    }
 }
 
 #[test]

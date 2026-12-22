@@ -113,14 +113,15 @@ the code (what applies when the variable is unset); where the production
 | `TRUSTED_PROXY_HOST` | `system-vision` | — | Host name of the nginx mTLS terminator — the only peer whose `X-Conecsa-Client-Verify` header is honored |
 | `TRAINING_ORPHAN_TIMEOUT_SEC` | `120` | `1800` | Client silence (s) after which training mode is exited automatically, so a dead hub or closed page cannot leave inference stopped; `0` disables |
 | `WAITRESS_THREADS` | `32` | — | Waitress task threads (MJPEG/SSE pin one each) |
+| `STREAM_RESERVED_THREADS` | `8` | — | Task threads no MJPEG/SSE stream may take, so status, snapshot and configuration requests always find one. At most `WAITRESS_THREADS` minus this many streams are open at once (24 by default); one more is refused with `503` and `Retry-After`. With a single task thread no stream is served |
 | `WAITRESS_OUTBUF_HIGH_WATERMARK` | `262144` (256 KiB) | `262144` | Bytes waitress queues per connection before pausing the response generator. Kept at about two processed frames so the latest-wins MJPEG feeds show a slow viewer (hub over a VPN) the newest frame instead of one buffered seconds earlier; the compose `sysctls` cap the kernel socket buffers to match (see [troubleshooting](troubleshooting.md)) |
 | `GATEWAY_GRPC_TIMEOUT` | `12` | — | Deadline (s) for every unary gRPC call to a backend that passes no explicit timeout; a call that exceeds it answers `504` |
-| `GATEWAY_GRPC_LONG_TIMEOUT` | `120` | — | Deadline (s) for the slow unary calls (model select/reload, detection start, runtime release/resume, training start/cancel/finish, dataset delete, capture, SAM unload) |
+| `GATEWAY_GRPC_LONG_TIMEOUT` | `120` | — | Deadline (s) for the slow unary calls (model select/reload, detection start, runtime release/resume, training start/cancel/finish, dataset delete, class removal, capture, SAM unload) |
 | `GATEWAY_GRPC_UPLOAD_TIMEOUT` | `600` | — | Deadline (s) for client-streaming uploads (model, dataset, weights) without an explicit timeout |
 | `STEREO_COMBINE` | `none` | `none` | Stereo combine for the training preview (matches inference-service); fallback only — the live inference config wins when reachable |
 | `STEREO_BLEND_ALPHA` | `0.5` | — | Blend factor for the training preview |
 | `STEREO_OFFSET` / `STEREO_OFFSET_Y` | `0.0` | — | Eye shift for the training preview (matches inference-service) |
-| `DEVICE_VERSION` | `unknown` | `2026.7-LTS` | Device software version, surfaced on `/api/v1/status` + `/api/v1/health` for the hub (the in-container mDNS record advertises it empty when unset) |
+| `DEVICE_VERSION` | `unknown` | `2026.8-LTS` | Device software version, surfaced on `/api/v1/status` + `/api/v1/health` for the hub (the in-container mDNS record advertises it empty when unset) |
 | `DEVICE_ID` | _(see description)_ | — | Device identity used by enrollment, the cert SAN and mDNS. Resolved in order: this variable, the hostname read from `CONECSA_HOST_HOSTNAME`, the container's hostname |
 | `CONECSA_HOST_HOSTNAME` | `/etc/conecsa/host_hostname` | — | File holding the host's hostname (compose bind-mounts the host's `/etc/hostname` there); the `DEVICE_ID` fallback, equal to the host avahi instance name |
 | `CONECSA_CERT_DIR` | `/etc/conecsa/certs` | — | Device key/CSR + hub-signed cert/CA (volume shared with the nginx TLS terminator) |
@@ -158,7 +159,7 @@ the code (what applies when the variable is unset); where the production
 | `TRAIN_TILE_OVERLAP` | `0.2` | — | Overlap fraction between adjacent training tiles (`0 ≤ f < 1`); mirrors `TILING_OVERLAP` |
 | `TRAIN_TILE_MIN_VISIBLE` | `0.25` | — | A box is kept in a tile when at least this fraction of its area lies inside it (`0 < f ≤ 1`); a tile whose only content was a smaller fragment is skipped rather than taught as background |
 | `TRAIN_OVERRIDES` | _(empty)_ | — | Space-separated allowlisted ultralytics `model.train` hyperparameters, e.g. `freeze=10 lr0=0.002 close_mosaic=5` (allowlist in `training-service/service/train_overrides.py`) |
-| `TRAIN_MIN_IMAGES` | `20` | — | Training gate: minimum images a dataset needs before a job can start |
+| `TRAIN_MIN_IMAGES` | `20` | — | Training gate: minimum images a dataset needs before a job can start (replicas count; at least 2 different labeled images are needed besides, one to train and one to validate) |
 | `TRAIN_DEFAULT_EPOCHS` | `50` | — | Epochs when the request does not set them |
 | `TRAIN_DEFAULT_PATIENCE` | `50` | — | Early-stopping patience when the request does not set it |
 | `TRAIN_AMP` | `1` | — | Mixed-precision training; `0`, `false` or `no` disables it |
@@ -187,7 +188,8 @@ the code (what applies when the variable is unset); where the production
 | Variable | Default | Compose | Description |
 |---|---|---|---|
 | `HARDWARE_AGENT_LISTEN` | `0.0.0.0:50051` | `0.0.0.0:50051` | gRPC `HardwareService` bind address |
-| `AP_ADDRESS_CIDR` | `10.98.76.1/24` | — | Address and subnet the device takes as a Wi-Fi access point (see [os-base hardware agent](services/os-hardware-agent.md#wi-fi-access-point)); a start is refused while the subnet overlaps an active network, so change it at sites that use that range. The access point also needs the `/run/systemd/network` bind mount `docker-compose.yml` gives `os-base`; without it a start is refused with "This deployment cannot manage the access point network file" |
+| `AP_ADDRESS_CIDR` | `10.98.76.1/24` | — | Address and subnet the device takes as a Wi-Fi access point (see [os-base hardware agent](services/os-hardware-agent.md#wi-fi-access-point)); a start is refused while the subnet overlaps an active network, so change it at sites that use that range. It must also stay outside the compose bridge `conecsa-network`, pinned to `172.30.0.0/24` in `docker-compose.yml`: containers on the bridge cannot reach stations on an overlapping access point. The access point also needs the `/run/systemd/network` bind mount `docker-compose.yml` gives `os-base`; without it a start is refused with "This deployment cannot manage the access point network file" |
+| `AP_WIRED` | `0` | — | `1` puts the access point on the wired network instead of a subnet of its own: the radio takes the wired port's address, the device answers ARP for the stations on the port and for the LAN on the radio (proxy ARP) and forwards between the two, and the DHCP server keeps serving the stations from a pool inside that subnet (the tenth to the thirtieth address of a `/24`; keep those free on the LAN). `AP_ADDRESS_CIDR` is then unused. The wired port needs a configured address, not a link-local one. The packet-filter rules come from the host unit `conecsa-ap-forwarding.service` of the Conecsa image, which the agent flags on and off (see [os-base hardware agent](services/os-hardware-agent.md#access-point-on-the-wired-network)) |
 | `CONECSA_CLOCK_FLOOR` | `/var/lib/conecsa/fake-hwclock` | — | Clock floor file shared with the host: `SetSystemTime` refuses times older than it and rewrites it after each accepted step (see [os-base hardware agent](services/os-hardware-agent.md#system-clock)) |
 | `PIN_PERFORMANCE_CLOCKS` | `1` | — | Pins the Jetson GPU/CPU performance clocks at startup; any other value disables |
 | `GPIO_POLL_MS` | `5` | — | GPIO poll loop interval (ms) |

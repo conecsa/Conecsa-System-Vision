@@ -81,7 +81,9 @@ class EventService:
         """Block until events or stats change (or *timeout*).
 
         Returns ``(version, new_events, stats_version, stats, changed)``. Stats
-        are only tracked when *last_stats_version* is not ``None``.
+        are only tracked when *last_stats_version* is not ``None``. A
+        subscriber that fell behind the replay buffer gets a single
+        ``state_snapshot`` instead of a replay with a hole in it.
         """
         track_stats = last_stats_version is not None
         with self._cond:
@@ -97,10 +99,11 @@ class EventService:
             events: List[Dict] = []
             if self._version != last_version:
                 events = [e for e in self._events if e["version"] > last_version]
-                if not events:
-                    snapshot = self._snapshot_locked()
-                    snapshot["version"] = self._version
-                    events = [snapshot]
+                oldest = self._events[0]["version"] if self._events else self._version
+                if not events or oldest > last_version + 1:
+                    # Its next event was evicted, or it is ahead of the bus (a
+                    # restart): reconcile rather than drop an invalidation.
+                    events = [self._snapshot_locked()]
 
             stats = (
                 dict(self._stats)
@@ -127,6 +130,8 @@ class EventService:
                 "trigger",
                 "areas",
                 "application",
+                "datasets",
+                "dataset",
             ],
             "data": {},
         }

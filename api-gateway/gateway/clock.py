@@ -45,6 +45,10 @@ _RPC_TIMEOUT_SEC = 3.0
 # rather than rebound through `global`.
 _last_attempt = {"at": float("-inf")}
 _lock = threading.Lock()
+# Whether the last verified hub stamp found this wall clock in agreement with
+# the hub's. False until the first one in this process, and again whenever a
+# stamp shows the clock off (a step that was rate-limited, refused or failed).
+_agreement = {"ok": False}
 
 
 def parse_hub_time(raw: Optional[str]) -> Optional[datetime]:
@@ -157,3 +161,35 @@ def sync_from_request_headers(headers) -> None:
     if not raw or not _hub_verified():
         return
     apply_hub_time(raw, "hub-poll")
+    _note_sync_anchor(raw)
+
+
+def hub_clock_agreed() -> bool:
+    """Whether this wall clock is known to agree with the paired hub's.
+
+    The hub's identity and its clock arrive on different requests: a verified
+    snapshot pull proves who is asking, not that the stamp on the status poll
+    was applied. The detection buffer takes a sync anchor only when this says
+    so (the gateway passes it on the snapshot request as ``clock_synced``).
+    """
+    return _agreement["ok"]
+
+
+def _note_sync_anchor(raw: str) -> None:
+    """Tell the audit trail the wall clock agrees with the hub's right now.
+
+    That (monotonic, wall) pair is what dates this boot's audit records if
+    they are still buffered after a reboot (conecsa_common.boot_clock). Only
+    noted while the two clocks actually agree: a step that was rate-limited
+    or refused leaves a wall clock no anchor may be taken from. Never raises.
+    """
+    hub_time = parse_hub_time(raw)
+    agreed = hub_time is not None and not should_step(hub_time)
+    _agreement["ok"] = agreed
+    if not agreed:
+        return
+    try:
+        from . import audit  # lazy: audit opens its database on first use
+        audit.buffer().note_clock_sync()
+    except Exception as ex:  # noqa: BLE001 — best-effort, like the step itself
+        logger.debug("clock: sync anchor not recorded: %s", ex)

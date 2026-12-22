@@ -123,17 +123,20 @@ impl ViewTransform {
     /// One step of a two-finger gesture: the fingers moved from `prev` to
     /// `next` (viewport fractions). Zooms by the change of their distance
     /// about their previous midpoint, then follows the midpoint.
-    pub fn pinch(self, prev: (Frac, Frac), next: (Frac, Frac)) -> Self {
-        let (d0, d1) = (distance(prev.0, prev.1), distance(next.0, next.1));
+    ///
+    /// `viewport` is its size in px: the distance is the one on the screen. In
+    /// fractions a turn of the hand would zoom, since the two axes of a
+    /// rectangular viewport are not to the same scale.
+    pub fn pinch(self, prev: (Frac, Frac), next: (Frac, Frac), viewport: (f32, f32)) -> Self {
+        let span = |(a, b): (Frac, Frac)| {
+            ((a.0 - b.0) * viewport.0).hypot((a.1 - b.1) * viewport.1)
+        };
+        let (d0, d1) = (span(prev), span(next));
         let factor = if d0 > 1e-4 { d1 / d0 } else { 1.0 };
         let (m0, m1) = (midpoint(prev.0, prev.1), midpoint(next.0, next.1));
         self.zoom_by(factor, m0)
             .pan_by((m1.0 - m0.0, m1.1 - m0.1))
     }
-}
-
-fn distance(a: Frac, b: Frac) -> f32 {
-    ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt()
 }
 
 fn midpoint(a: Frac, b: Frac) -> Frac {

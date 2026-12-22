@@ -4,8 +4,8 @@
 
 """Serialized ``CameraConfig`` size against the SHM config region.
 
-The config region of the camera segment header holds 4 KiB (protocol version
-3) and ``write_config_bytes`` drops anything larger, so the message size is part
+The config region of the camera segment header holds 4 KiB (since protocol
+version 3) and ``write_config_bytes`` drops anything larger, so the message size is part
 of the contract. The same figures are pinned on the producer side in
 ``webcam-server/src/webcam_server/shm.rs``.
 """

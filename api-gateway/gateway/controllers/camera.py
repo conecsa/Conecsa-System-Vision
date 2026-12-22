@@ -18,21 +18,24 @@ from ..helpers import (
     _publish_if_success,
     _response_json,
 )
+from ..stream_slots import stream_response
 from . import api_bp
 
 
 @api_bp.route('/api/v1/video_feed', methods=['GET'])
 def video_feed():
     """GET /api/v1/video_feed — gateway relay."""
-    return Response(media.generate_raw(),
-                    mimetype="multipart/x-mixed-replace; boundary=frame")
+    return stream_response(media.generate_raw,
+                           "multipart/x-mixed-replace; boundary=frame",
+                           empty_message=media.NO_FRAMES)
 
 
 @api_bp.route('/api/v1/video_feed_processed', methods=['GET'])
 def video_feed_processed():
     """GET /api/v1/video_feed_processed — gateway relay."""
-    return Response(media.generate_processed(),
-                    mimetype="multipart/x-mixed-replace; boundary=frame")
+    return stream_response(media.generate_processed,
+                           "multipart/x-mixed-replace; boundary=frame",
+                           empty_message=media.NO_FRAMES)
 
 
 @api_bp.route('/api/v1/camera/devices', methods=['GET'])

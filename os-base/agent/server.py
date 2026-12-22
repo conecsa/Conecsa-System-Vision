@@ -25,6 +25,7 @@ if _PROTO_DIR not in sys.path:
 import hardware_pb2 as pb  # noqa: E402
 import hardware_pb2_grpc as pb_grpc  # noqa: E402
 
+from . import wired_ap  # noqa: E402
 from .ap_agent import ApAgent  # noqa: E402
 from .clocks_agent import pin_performance_clocks  # noqa: E402
 from .gpio_agent import GpioAgent  # noqa: E402
@@ -73,7 +74,19 @@ class HardwareServicer(pb_grpc.HardwareServiceServicer):
     """
 
     def __init__(self, gpio: GpioAgent):
-        self.ap = ApAgent(NetworkAgent._discover)
+        # The access point on the wired network is a site setting: the wired
+        # port is prepared for it (or released once the setting is gone)
+        # before the radio is touched, each change undone if the port would
+        # lose its address.
+        wired = wired_ap.wired_enabled()
+        try:
+            if wired:
+                wired_ap.prepare_port(NetworkAgent._discover())
+            else:
+                wired_ap.release_port(NetworkAgent._discover())
+        except wired_ap.WiredApError as exc:
+            logger.error("%s", exc)
+        self.ap = ApAgent(NetworkAgent._discover, wired=wired)
         self.network = NetworkAgent(ap=self.ap)
         self.gpio = gpio
         # Whatever the radio was doing before this process started, it is a

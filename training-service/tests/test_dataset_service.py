@@ -4,10 +4,14 @@
 
 """Unit tests for DatasetService validation and on-disk CRUD."""
 import json
+import os
 from types import SimpleNamespace
 
+import cv2
+import numpy as np
 import pytest
 import yaml
+from service import dataset_service
 from service.dataset_service import (
     LEGACY_GEOMETRY,
     Box,
@@ -15,6 +19,8 @@ from service.dataset_service import (
     DatasetService,
     ImageEntry,
     NamedBox,
+    NamedPolygon,
+    Polygon,
     geometry_for,
     normalize_geometry,
     validate_dataset_name,
@@ -76,8 +82,8 @@ class TestClassColorSuffix:
         svc = DatasetService(_DATASET_ID, str(tmp_path), config=cfg)
         svc.add_class("cap #ff0000")
         svc.add_class("bottle")
-        for _ in range(2):
-            entry = svc.add_image(b"img")
+        for n in range(2):
+            entry = svc.add_image(b"img%d" % n)
             svc.set_labels(entry.image_id, [Box(0, 0.5, 0.5, 0.2, 0.2)])
 
         result = svc.build_split("job-1")
@@ -101,8 +107,8 @@ class TestClassColorSuffix:
         ok, jpeg = cv2.imencode(".jpg", np.full((720, 1280, 3), 90, dtype=np.uint8))
         assert ok
         ids = []
-        for _ in range(3):
-            entry = svc.add_image(jpeg.tobytes())
+        for n in range(3):
+            entry = svc.add_image(jpeg.tobytes() + b"%d" % n)  # three photos
             # Wholly inside tile 0 (x 192..448 px); tile 1 becomes background.
             svc.set_labels(entry.image_id, [Box(0, 0.25, 0.5, 0.2, 0.2)])
             ids.append(entry.image_id)
@@ -397,7 +403,8 @@ class TestBuildSplitTiles:
         np = pytest.importorskip("numpy")
         ok, buf = cv2.imencode(".jpg", np.full((height, width, 3), 90, dtype=np.uint8))
         assert ok
-        entry = svc.add_image(buf.tobytes())
+        # Trailing bytes differ: a different photo every call.
+        entry = svc.add_image(buf.tobytes() + b"%08d" % len(svc.list_images()))
         svc.set_labels(entry.image_id, boxes)
         return entry.image_id
 
@@ -444,3 +451,378 @@ class TestBuildSplitTiles:
         self._add(svc, 640, 640, [Box(0, 0.5, 0.5, 0.1, 0.1)])
         result = svc.build_split("job-l", tile="auto")
         assert result.geometry == "frames" and result.stats.whole == 2
+
+    @pytest.mark.parametrize("flagged", [True, False])
+    def test_a_photo_and_its_copies_stay_on_one_side(self, tmp_path, flagged):
+        svc = self._service(tmp_path)
+        for _ in range(5):
+            image_id = self._add(svc, 640, 640, [Box(0, 0.5, 0.5, 0.1, 0.1)])
+            svc.replicate_image(image_id, 3)
+        if not flagged:  # as after an export and re-import
+            meta = svc._load_meta()
+            meta["replica_image_ids"] = []
+            svc._save_meta(meta)
+        result = svc.build_split("job-r")
+        root = tmp_path / "runs" / "job-r" / "dataset"
+        train, valid = ([p.read_bytes() for p in (root / side / "images").iterdir()]
+                        for side in ("train", "valid"))
+        assert not set(train) & set(valid)
+        # One validation photo, once; the other four train with their copies.
+        assert (len(train), len(valid)) == (16, 1) == (result.train_count, result.valid_count)
+
+
+class TestRemoveClassIsAtomic:
+    """Label ids and the class list change together, or not at all."""
+
+    _ROW = "0.500000 0.500000 0.200000 0.200000\n"
+
+    @pytest.fixture
+    def abc(self, ds, tmp_path):
+        """[A, B, C] with one image labeled per class; returns {name: image id}."""
+        _write_classes(tmp_path, ["A", "B", "C"])
+        ids = {}
+        for class_id, name in enumerate("ABC"):
+            ids[name] = ds.add_image(b"img").image_id
+            ds.set_labels(ids[name], [Box(class_id, 0.5, 0.5, 0.2, 0.2)])
+        return ids
+
+    @staticmethod
+    def _names(svc, ids):
+        """{image's original class: the class names its labels now read as}."""
+        classes = svc.get_classes()
+        return {name: [classes[b.class_id] for b in svc.get_labels(image_id)]
+                for name, image_id in ids.items()}
+
+    def _reopen(self, tmp_path):
+        return DatasetService(_DATASET_ID, str(tmp_path), config=None)
+
+    def test_labels_keep_their_class_names(self, ds, abc, tmp_path):
+        assert ds.remove_class(1) == ["A", "C"]
+        want = {"A": ["A"], "B": [], "C": ["C"]}
+        assert self._names(ds, abc) == want
+        assert self._names(self._reopen(tmp_path), abc) == want
+        assert not list(tmp_path.glob(".class-change*"))
+
+    def test_a_failure_while_staging_changes_nothing(self, ds, abc, tmp_path, monkeypatch):
+        def fail(*_a, **_k):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(dataset_service, "atomic_write_json", fail)
+        with pytest.raises(OSError):
+            ds.remove_class(1)
+        want = {"A": ["A"], "B": ["B"], "C": ["C"]}
+        assert self._names(ds, abc) == want
+        assert self._names(self._reopen(tmp_path), abc) == want
+        assert not list(tmp_path.glob(".class-change*"))
+
+    @pytest.mark.parametrize("step", range(4))
+    def test_an_interruption_after_the_commit_is_finished_later(
+            self, ds, abc, tmp_path, monkeypatch, step):
+        # Renames after the commit: old labels out, new labels in, class list
+        # in, change directory retired.
+        calls = {"n": -1}  # the commit itself is not one of them
+        real_rename, real_replace = os.rename, os.replace
+
+        def flaky(real):
+            def call(src, dst):
+                if ".class-change" in str(src) + str(dst) and ".tmp-" not in str(src):
+                    if calls["n"] == step:
+                        raise OSError("I/O error")
+                    calls["n"] += 1
+                return real(src, dst)
+            return call
+
+        with monkeypatch.context() as m:
+            m.setattr(dataset_service.os, "rename", flaky(real_rename))
+            m.setattr(dataset_service.os, "replace", flaky(real_replace))
+            with pytest.raises(OSError):
+                ds.remove_class(1)
+            # Still failing: labels are refused rather than read under wrong names.
+            with pytest.raises(OSError):
+                ds.get_labels(abc["C"])
+
+        want = {"A": ["A"], "B": [], "C": ["C"]}
+        assert self._names(self._reopen(tmp_path), abc) == want
+        assert not list(tmp_path.glob(".class-change*"))
+
+    def test_the_same_handle_recovers_too(self, ds, abc, monkeypatch):
+        with monkeypatch.context() as m:
+            m.setattr(ds, "_finish_class_change", lambda: None)
+            ds.remove_class(1)
+        assert self._names(ds, abc) == {"A": ["A"], "B": [], "C": ["C"]}
+
+
+class TestReplicateRollback:
+    """A failed replication leaves the dataset as it was."""
+
+    @staticmethod
+    def _files(tmp_path):
+        return {str(p.relative_to(tmp_path)): p.read_bytes()
+                for p in tmp_path.rglob("*") if p.is_file()}
+
+    @pytest.fixture
+    def image_id(self, ds, tmp_path):
+        _write_classes(tmp_path, ["A"])
+        image_id = ds.add_image(b"img").image_id
+        ds.set_labels(image_id, [Box(0, 0.5, 0.5, 0.2, 0.2)])
+        ds.replicate_image(image_id, 1)
+        return image_id
+
+    @pytest.mark.parametrize("writer", ["_write_shapes", "_save_meta"])
+    def test_a_failed_write_is_rolled_back(self, ds, image_id, tmp_path, monkeypatch, writer):
+        before = self._files(tmp_path)
+
+        def fail(*_a, **_k):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(ds, writer, fail)
+        with pytest.raises(OSError):
+            ds.replicate_image(image_id, 3)
+        assert self._files(tmp_path) == before
+
+    def test_a_half_written_jpeg_is_rolled_back(self, ds, image_id, tmp_path, monkeypatch):
+        before = self._files(tmp_path)
+
+        # Not bytes: the destination is opened (and created), the write fails.
+        monkeypatch.setattr(ds, "get_image_bytes", lambda _id: object())
+        with pytest.raises(TypeError):
+            ds.replicate_image(image_id, 1)
+        assert self._files(tmp_path) == before
+
+
+class TestTrainingGate:
+    """The gate refuses what the split could not divide, before a job starts."""
+
+    @pytest.fixture
+    def svc(self, tmp_path):
+        cfg = SimpleNamespace(MIN_IMAGES=4, runs_dir=str(tmp_path / "runs"))
+        svc = DatasetService(_DATASET_ID, str(tmp_path), config=cfg)
+        svc.add_class("cap")
+        self.ids = [svc.add_image(b"img%d" % n).image_id for n in range(4)]
+        return svc
+
+    def _label(self, svc, image_id):
+        svc.set_labels(image_id, [Box(0, 0.5, 0.5, 0.2, 0.2)])
+
+    def test_one_labeled_image_leaves_nothing_to_validate_on(self, svc):
+        self._label(svc, self.ids[0])
+        with pytest.raises(DatasetError, match="at least 2 different images"):
+            svc.validate_for_training()
+        with pytest.raises(DatasetError, match="at least 2 different images"):
+            svc.build_split("job-1")
+        self._label(svc, self.ids[1])
+        svc.validate_for_training()
+        split = svc.build_split("job-2")
+        assert (split.train_count, split.valid_count) == (1, 1)
+
+    def test_replicas_count_for_the_minimum_but_not_as_a_second_image(self, svc):
+        self._label(svc, self.ids[0])
+        for image_id in self.ids[1:]:
+            svc.delete_image(image_id)
+        with pytest.raises(DatasetError, match="At least 4 images"):
+            svc.validate_for_training()
+        svc.replicate_image(self.ids[0], 3)
+        with pytest.raises(DatasetError, match="replicas do not count"):
+            svc.validate_for_training()
+
+
+class TestRemoveClassExpectedName:
+    def test_a_repeated_removal_never_takes_the_next_class(self, ds, tmp_path):
+        _write_classes(tmp_path, ["A", "B", "C"])
+        image_id = ds.add_image(b"img").image_id
+        ds.set_labels(image_id, [Box(2, 0.5, 0.5, 0.2, 0.2)])
+        assert ds.remove_class(1, "B") == ["A", "C"]
+        with pytest.raises(DatasetError, match="class 1 is now 'C', not 'B'"):
+            ds.remove_class(1, "B")
+        assert ds.get_classes() == ["A", "C"]
+        assert [b.class_id for b in ds.get_labels(image_id)] == [1]
+
+    def test_without_a_name_the_index_decides(self, ds, tmp_path):
+        _write_classes(tmp_path, ["A", "B"])
+        assert ds.remove_class(0) == ["B"]
+
+
+class TestClassesResolvedByName:
+    """A record names a class; the dataset's entry may carry a display colour."""
+
+    @staticmethod
+    def _dataset(tmp_path, classes, task="detect"):
+        ds = DatasetService("d1", str(tmp_path / "d1"), config=SimpleNamespace(MIN_IMAGES=1))
+        ds.write_meta("d1", geometry={"native": True}, task=task)
+        for name in classes:
+            ds.add_class(name)
+        return ds
+
+    @staticmethod
+    def _add(ds, name, task="detect"):
+        """Add an image labeled ``name``; returns the class id it was given."""
+        ok, buf = cv2.imencode(".jpg", np.zeros((40, 60, 3), np.uint8))
+        assert ok
+        jpeg = buf.tobytes()
+        if task == "segment":
+            ring = [[0.1, 0.1], [0.6, 0.1], [0.6, 0.8], [0.1, 0.8]]
+            entry = ds.add_labeled_image(jpeg, [], polygons=[NamedPolygon(name, ring)])
+            return ds.get_polygons(entry.image_id)[0].class_id
+        if task in ("classify", "face"):
+            return ds.add_labeled_image(jpeg, [], image_class=name).image_class
+        entry = ds.add_labeled_image(jpeg, [NamedBox(name, 0.5, 0.5, 0.2, 0.2)])
+        return ds.get_labels(entry.image_id)[0].class_id
+
+    @pytest.mark.parametrize("task", ["detect", "segment", "classify", "face"])
+    @pytest.mark.parametrize("stored, incoming", [
+        ("Cap #12abef", "Cap"),
+        ("Cap", "Cap #12abef"),
+        ("Cap #12abef", "Cap #ff0000"),
+        ("Cap #fff", "Cap"),
+    ])
+    def test_a_display_colour_does_not_make_another_class(self, tmp_path, task, stored, incoming):
+        ds = self._dataset(tmp_path, ["Box", stored], task)
+        assert self._add(ds, incoming, task) == 1
+        assert ds.get_classes() == ["Box", stored], "the entry keeps its text"
+
+    def test_the_colour_given_by_a_rename_is_kept(self, tmp_path):
+        ds = self._dataset(tmp_path, ["Cap"])
+        ds.rename_class(0, "Cap #12abef")
+        assert self._add(ds, "Cap") == 0
+        assert ds.get_classes() == ["Cap #12abef"]
+
+    @pytest.mark.parametrize("stored, incoming", [
+        ("Cap", "cap"), ("item #3", "item"), ("item", "item #3"), ("Cap", "Bottle")])
+    def test_another_name_is_another_class(self, tmp_path, stored, incoming):
+        ds = self._dataset(tmp_path, [stored])
+        assert self._add(ds, incoming) == 1
+        assert ds.get_classes() == [stored, incoming]
+
+    def test_two_colours_of_a_new_name_in_one_image_are_one_class(self, tmp_path):
+        ds = self._dataset(tmp_path, [])
+        ok, buf = cv2.imencode(".jpg", np.zeros((40, 60, 3), np.uint8))
+        assert ok
+        ds.add_labeled_image(buf.tobytes(), [NamedBox("Cap #111111", 0.3, 0.3, 0.1, 0.1),
+                                             NamedBox("Cap #222222", 0.7, 0.7, 0.1, 0.1)])
+        assert ds.get_classes() == ["Cap #111111"]
+
+    def test_a_dataset_already_split_prefers_the_exact_entry_or_refuses(self, tmp_path):
+        ds = self._dataset(tmp_path, ["Cap #111111", "Cap #222222"])
+        assert self._add(ds, "Cap #222222") == 1
+        images = len(ds.list_images())
+        with pytest.raises(DatasetError, match="several classes"):
+            self._add(ds, "Cap")
+        assert ds.get_classes() == ["Cap #111111", "Cap #222222"]
+        assert len(ds.list_images()) == images
+
+
+class TestSavesAcrossARemoval:
+    """Class ids only mean something at a class revision: a save from before a
+    removal its author has not heard of must not land on another class."""
+
+    @pytest.fixture
+    def abc(self, tmp_path):
+        ds = DatasetService("d1", str(tmp_path / "d1"), config=SimpleNamespace(MIN_IMAGES=1))
+        for name in ("A", "B", "C"):
+            ds.add_class(name)
+        return ds, ds.add_image(b"jpeg").image_id
+
+    @staticmethod
+    def _names(ds, image_id):
+        classes = ds.get_classes()
+        return [classes[b.class_id] for b in ds.get_labels(image_id)]
+
+    @staticmethod
+    def _boxes(*ids):
+        return [Box(i, 0.5, 0.5, 0.2, 0.2) for i in ids]
+
+    def test_an_edit_queued_before_a_lost_removal_keeps_its_class(self, abc):
+        # Regression: the pending box of B, id 1, was stored as C.
+        ds, image = abc
+        ds.remove_class(0, "A")
+        ds.set_labels(image, self._boxes(1), revision=0)
+        assert self._names(ds, image) == ["B"]
+
+    def test_the_removed_class_goes_from_the_save_too(self, abc):
+        ds, image = abc
+        ds.remove_class(1)
+        ds.set_labels(image, self._boxes(0, 1, 2), revision=0)
+        assert self._names(ds, image) == ["A", "C"]
+
+    def test_a_second_client_changing_the_list_is_followed(self, abc):
+        ds, image = abc
+        ds.remove_class(0)              # this client's, answer lost
+        ds.rename_class(1, "C2")        # another client's changes
+        ds.remove_class(0)
+        ds.add_class("D")
+        ds.set_labels(image, self._boxes(1, 2), revision=0)
+        assert self._names(ds, image) == ["C2"], "B is gone, C has a new name"
+
+    def test_a_save_from_the_current_list_is_stored_as_it_is(self, abc):
+        ds, image = abc
+        ds.remove_class(0)
+        ds.set_labels(image, self._boxes(1), revision=1)
+        assert self._names(ds, image) == ["C"]
+        ds.set_labels(image, self._boxes(0))    # a client that does not say
+        assert self._names(ds, image) == ["B"]
+
+    def test_an_unknown_revision_changes_nothing(self, abc):
+        ds, image = abc
+        ds.set_labels(image, self._boxes(1))
+        with pytest.raises(DatasetError, match="open the dataset again"):
+            ds.set_labels(image, self._boxes(0), revision=1)
+        assert self._names(ds, image) == ["B"]
+
+    @pytest.mark.parametrize("task", ["classify", "segment"])
+    def test_image_classes_and_polygons_are_moved_as_well(self, tmp_path, task):
+        ds = DatasetService("d2", str(tmp_path / "d2"), config=SimpleNamespace(MIN_IMAGES=1))
+        ds.write_meta("d2", geometry={"native": True}, task=task)
+        for name in ("A", "B", "C"):
+            ds.add_class(name)
+        ok, buf = cv2.imencode(".jpg", np.zeros((40, 60, 3), np.uint8))
+        assert ok
+        image = ds.add_image(buf.tobytes()).image_id
+        ds.remove_class(0)
+        ring = [[0.1, 0.1], [0.6, 0.1], [0.6, 0.8], [0.1, 0.8]]
+        if task == "classify":
+            ds.set_labels(image, [], image_class=1, revision=0)
+            assert ds.read_labels(image)[2:] == (0, 1)
+            ds.set_labels(image, [], image_class=0, revision=0)
+            assert ds.get_image_class(image) is None
+        else:
+            ds.set_labels(image, [], polygons=[Polygon(0, ring), Polygon(2, ring)], revision=0)
+            assert [p.class_id for p in ds.get_polygons(image)] == [1]
+
+    def test_a_rename_from_an_older_list_names_the_same_class(self, abc):
+        ds, _ = abc
+        ds.remove_class(0)
+        assert ds.rename_class(1, "Bolt", revision=0) == ["Bolt", "C"]
+        with pytest.raises(DatasetError, match="removed"):
+            ds.rename_class(0, "X", revision=0)
+
+    def test_the_log_survives_a_restart_and_an_interrupted_switch(self, abc, monkeypatch):
+        ds, image = abc
+        root = ds._root
+        ds.set_labels(image, self._boxes(2))
+        ds.remove_class(0)
+        real = os.replace
+
+        def cut(src, dst):
+            if dst == ds._classes_file:     # the switch, after its commit point
+                raise OSError("power cut")
+            return real(src, dst)
+
+        monkeypatch.setattr(dataset_service.os, "replace", cut)
+        with pytest.raises(OSError, match="power cut"):
+            ds.remove_class(0)
+        monkeypatch.undo()
+        again = DatasetService("d1", root, config=SimpleNamespace(MIN_IMAGES=1))
+        assert again.class_list() == (["C"], [0, 0])
+        assert self._names(again, image) == ["C"]
+
+    def test_a_removal_that_was_not_committed_leaves_no_entry(self, abc, monkeypatch):
+        ds, _ = abc
+
+        def refuse(src, dst):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(dataset_service.os, "rename", refuse)
+        with pytest.raises(OSError, match="disk full"):
+            ds.remove_class(0)
+        monkeypatch.undo()
+        assert ds.class_list() == (["A", "B", "C"], [])

@@ -27,6 +27,7 @@ SRC_URI = " \
     file://conecsa-fake-hwclock.service \
     file://conecsa-fake-hwclock-save.service \
     file://conecsa-fake-hwclock-save.timer \
+    file://conecsa-ap-forwarding.service \
     "
 
 S = "${WORKDIR}"
@@ -156,6 +157,12 @@ do_install() {
         ${D}${systemd_system_unitdir}/conecsa-fake-hwclock-save.service
     install -m 0644 ${WORKDIR}/conecsa-fake-hwclock-save.timer \
         ${D}${systemd_system_unitdir}/conecsa-fake-hwclock-save.timer
+
+    # Access point on the wired network (AP_WIRED): the packet-filter rules
+    # that let the stations through, applied at boot while the agent's flag
+    # file exists (ConditionPathExists) and started by the agent on demand.
+    install -m 0644 ${WORKDIR}/conecsa-ap-forwarding.service \
+        ${D}${systemd_system_unitdir}/conecsa-ap-forwarding.service
     install -d ${D}${localstatedir}/lib/conecsa
 }
 
@@ -179,6 +186,7 @@ FILES:${PN} = " \
     ${systemd_system_unitdir}/conecsa-fake-hwclock.service \
     ${systemd_system_unitdir}/conecsa-fake-hwclock-save.service \
     ${systemd_system_unitdir}/conecsa-fake-hwclock-save.timer \
+    ${systemd_system_unitdir}/conecsa-ap-forwarding.service \
     ${localstatedir}/lib/conecsa \
     /root/.ssh \
     "
@@ -213,6 +221,9 @@ pkg_postinst:${PN}() {
         # keep saving it while the system runs (no RTC battery on this board).
         systemctl $OPTS enable conecsa-fake-hwclock.service
         systemctl $OPTS enable conecsa-fake-hwclock-save.timer
+        # Forwarding for the access point on the wired network; a no-op at
+        # boot until the os-base agent has written its flag file.
+        systemctl $OPTS enable conecsa-ap-forwarding.service
     fi
 }
 

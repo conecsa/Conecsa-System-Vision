@@ -74,7 +74,7 @@ fn a_class_removal_is_a_barrier_no_write_merges_across() {
     // when it does not): it must stay a separate request behind it.
     let ops = vec![
         write("a", 1, false),
-        LabelOp::RemoveClass { index: 0, epoch: 0 },
+        LabelOp::RemoveClass { index: 0, name: "cap".into(), epoch: 0 },
         write("a", 2, false),
     ];
     assert_eq!(queued(ops.clone()), ops);
@@ -132,4 +132,48 @@ fn a_second_removal_confirmed_on_the_old_list_removes_the_class_picked() {
     assert_eq!(rebase_index(0, &[0]), None);
     // A class below the removed one keeps its index.
     assert_eq!(rebase_index(0, &[2]), Some(0));
+}
+
+#[wasm_bindgen_test]
+fn a_class_list_brings_the_removals_this_editor_missed() {
+    // Classes a b c; removing a (0) was applied but its answer lost, then
+    // another client removed c (by then at 1).
+    assert_eq!(new_removals(&[], &[0, 1]), Some(vec![0, 1]));
+    assert_eq!(new_removals(&[0], &[0, 1]), Some(vec![1]));
+    assert_eq!(new_removals(&[0, 1], &[0, 1]), Some(vec![]));
+    // An answer from before the list on screen must not bring the old one back.
+    assert_eq!(new_removals(&[0, 1], &[0]), None);
+}
+
+#[wasm_bindgen_test]
+fn labels_wait_for_a_class_list_of_their_numbering() {
+    leptos::prelude::Owner::new().with(|| {
+        let queue = LabelQueue::new();
+        assert!(queue.behind(0), "no class list was read yet");
+        assert_eq!(queue.adopt(vec![4, 4]), Some(vec![]), "nothing on screen to move yet");
+        assert_eq!(queue.epoch(), 2);
+        assert!(!queue.behind(1) && !queue.behind(2) && queue.behind(3));
+        assert_eq!(queue.adopt(vec![4]), None);
+        assert_eq!(queue.epoch(), 2);
+        assert_eq!(queue.adopt(vec![4, 4, 0]), Some(vec![0]));
+        assert_eq!(queue.removals_since(1), vec![4, 0]);
+    });
+}
+
+#[wasm_bindgen_test]
+fn a_save_pending_across_a_lost_removal_keeps_its_own_numbering() {
+    // The removal's answer was lost and the list could not be read either:
+    // the save goes out as captured, saying so, for the server to move.
+    leptos::prelude::Owner::new().with(|| {
+        let queue = LabelQueue::new();
+        queue.adopt(Vec::new());
+        let LabelOp::Write(mut w) = write("a", 1, false) else { unreachable!() };
+        w.boxes = vec![b(1)];
+        let sent = queue.rebase_write(w.clone());
+        assert_eq!((sent.boxes, sent.epoch), (vec![b(1)], 0));
+        // Once the list is known the editor moves it itself, only once.
+        queue.adopt(vec![0]);
+        let sent = queue.rebase_write(w);
+        assert_eq!((sent.boxes, sent.epoch), (vec![b(0)], 1));
+    });
 }

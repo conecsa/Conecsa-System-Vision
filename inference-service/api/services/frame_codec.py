@@ -16,6 +16,7 @@ conversion pt→onnx→engine.)
 """
 import logging
 import os
+from functools import lru_cache
 from typing import Dict, Optional
 
 # noinspection PyPackageRequirements
@@ -23,6 +24,7 @@ import cv2  # ships in conecsa-os-base:base
 
 # noinspection PyPackageRequirements
 import numpy as np  # ships in conecsa-os-base:base
+from conecsa_shm import stereo
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +66,18 @@ def encode_frame(frame: np.ndarray, quality: int = 85) -> Optional[bytes]:
     except Exception as ex:
         logger.error(f"Failed to encode frame: {ex}")
         return None
+
+
+@lru_cache(maxsize=16)
+def _rgb_level_table(r: int, g: int, b: int) -> np.ndarray:
+    """The BGR output of every input level under the given gains (128 = neutral).
+
+    A ``(1, 256, 3)`` table for ``cv2.LUT``. The gains come from sliders, so a
+    handful of tables covers a whole session.
+    """
+    levels = np.arange(256, dtype=np.float32)
+    table = np.stack([levels * np.float32(gain / 128.0) for gain in (b, g, r)], axis=-1)
+    return np.clip(table, 0, 255).astype(np.uint8)[None]
 
 
 class FrameCodecService:
@@ -116,26 +130,14 @@ class FrameCodecService:
     def combine_stereo(self, frame: Optional[np.ndarray]) -> Optional[np.ndarray]:
         """Combine a side-by-side stereo frame into a single image.
 
-        The camera packs the two eyes left|right in one frame, so we split it in
-        half and blend the eyes. The result (half width, full height) feeds both
-        the displayed stream and YOLO inference. Returns the frame unchanged when
-        stereo combine is disabled or the frame is too narrow to split.
+        The result (half width, full height) feeds both the displayed stream
+        and inference. Returns the frame unchanged when stereo combine is
+        disabled or the frame is too narrow to split.
         """
-        if not self._stereo_enabled or frame is None:
+        if not self._stereo_enabled:
             return frame
-        h, w = frame.shape[:2]
-        if w < 2:
-            return frame
-        half = w // 2
-        left = frame[:, :half]
-        right = frame[:, w - half:]
-        # Shift the right eye (X and Y) to control overlap/alignment.
-        sx = int(round(self._stereo_offset * half))
-        sy = int(round(self._stereo_offset_y * h))
-        if sx != 0 or sy != 0:
-            m = np.array([[1, 0, sx], [0, 1, sy]], dtype=np.float32)
-            right = cv2.warpAffine(right, m, (half, h))
-        return cv2.addWeighted(left, self._stereo_alpha, right, 1.0 - self._stereo_alpha, 0.0)
+        return stereo.combine_stereo(frame, self._stereo_alpha, self._stereo_offset,
+                                     self._stereo_offset_y)
 
     @staticmethod
     def apply_rgb_levels(frame: Optional[np.ndarray], r: int, g: int, b: int) -> Optional[np.ndarray]:
@@ -150,12 +152,7 @@ class FrameCodecService:
             return frame
         if r == 128 and g == 128 and b == 128:
             return frame
-        out = frame.astype(np.float32)
-        out[:, :, 0] *= b / 128.0  # B
-        out[:, :, 1] *= g / 128.0  # G
-        out[:, :, 2] *= r / 128.0  # R
-        np.clip(out, 0, 255, out=out)
-        return out.astype(np.uint8)
+        return np.asarray(cv2.LUT(frame, _rgb_level_table(r, g, b)))
 
     # ── Stereo configuration (delegated to from VideoService) ──
 

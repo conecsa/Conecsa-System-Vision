@@ -100,6 +100,12 @@ RUN mkdir -p /data/models /data/runs /data/training
 # services also see the live os-base/conecsa_shm via the bind-mounted /workspace.
 COPY os-base/conecsa_shm/ /usr/local/lib/python3.10/dist-packages/conecsa_shm/
 
+# Shared dependency-free helpers, importable as `conecsa_common`, exactly as in
+# the production base image. The smoke test fails this build rather than the
+# start of every service built from it.
+COPY os-base/conecsa_common/ /usr/local/lib/python3.10/dist-packages/conecsa_common/
+RUN python3 -c "import conecsa_common.events, conecsa_common.tiling, conecsa_shm.mosaic"
+
 # Third-party notices, at the same path as the production base image.
 COPY os-base/THIRD-PARTY-NOTICES.md /usr/share/doc/conecsa/THIRD-PARTY-NOTICES-os-base.md
 

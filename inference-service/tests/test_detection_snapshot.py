@@ -3,10 +3,13 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 """Unit tests for the pure snapshot helpers of the detection service."""
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 from api.config import Config
 from api.models.detection_models import Detection, DetectionResult
+from api.postprocess.base import PostprocessResult
 from api.services.detection_service import DetectionService, normalized_bbox
 
 
@@ -65,6 +68,50 @@ class TestSnapshotItems:
         snap = _snapshot([], [{"class_id": 0, "class_name": "cat", "confidence": 0.3}])
         assert snap["detections"] == [] and snap["total"] == 0
         assert snap["candidates"][0]["class_name"] == "cat"
+
+
+class _StaticPostprocessor:
+    """Decodes every frame to the same empty result (no runtime needed)."""
+
+    def reset_state(self):
+        pass
+
+    def process(self, outputs, frame, metas, tiled):
+        return PostprocessResult(frame, 0, [])
+
+
+class TestResultSeq:
+    """``result_seq`` lets a poller tell a fresh inference from a frozen result."""
+
+    FRAME = np.zeros((360, 640, 3), np.uint8)
+
+    def _service(self):
+        service = DetectionService.__new__(DetectionService)
+        vars(service).update(postprocessor=_StaticPostprocessor(), generation=0,
+                             buffer_service=None, _result_seq=0,
+                             model_manager=SimpleNamespace(tiling_active=False),
+                             last_detection_result=None, _camera_layout_ids=None)
+        return service
+
+    def test_no_result_reports_zero(self):
+        snap = DetectionService(Config()).detections_snapshot(include_frame=False)
+        assert snap["result_seq"] == 0 and snap["total"] == 0
+
+    def test_each_finished_frame_advances_the_stamp(self):
+        service = self._service()
+        first = service.finish([[0]], self.FRAME, [SimpleNamespace()])
+        second = service.finish([[0]], self.FRAME, [SimpleNamespace()])
+        assert first is not None and second is not None
+        assert first.seq == 1 and second.seq == 2
+
+    def test_the_snapshot_carries_the_stamp_of_its_result(self):
+        snap = _snapshot([])
+        assert snap["result_seq"] == 0
+        svc = DetectionService(Config())
+        svc.last_detection_result = DetectionResult(
+            detections=[], processed_image=self.FRAME, inference_time=0.0,
+            num_detections=0, seq=7)
+        assert svc.detections_snapshot(include_frame=False)["result_seq"] == 7
 
 
 class TestSnapshotPolygons:

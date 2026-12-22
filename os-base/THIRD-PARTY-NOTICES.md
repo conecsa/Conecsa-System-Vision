@@ -35,6 +35,7 @@ with the installed package.
 | requests | Apache Software License | https://github.com/psf/requests |
 | six | MIT License | https://github.com/benjaminp/six |
 | typing_extensions | PSF-2.0 | https://github.com/python/typing_extensions |
+| tzdata | Apache-2.0 | https://github.com/python/tzdata |
 | ultralytics | GNU Affero General Public License v3 or later (AGPLv3+) | https://ultralytics.com |
 | ultralytics-thop | GNU Affero General Public License v3 or later (AGPLv3+) | https://ultralytics.com |
 | urllib3 | MIT | https://pypi.org/project/urllib3/ |

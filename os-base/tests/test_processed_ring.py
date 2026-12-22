@@ -4,6 +4,7 @@
 
 """Tests for the processed-frame seqlock ring (conecsa_shm.processed_ring, v2)."""
 import hashlib
+import os
 import struct
 import threading
 import uuid
@@ -25,7 +26,6 @@ def ring():
     yield writer, reader
     reader.close()
     writer.close()
-    import os
     os.unlink(f"/dev/shm/{name}")
 
 
@@ -120,3 +120,110 @@ def test_the_default_slot_fits_a_busy_ip_camera_mosaic(monkeypatch):
     from conecsa_shm.processed_ring import _default_slot_bytes
 
     assert _default_slot_bytes() == 4 << 20
+
+
+class TestOpenRetries:
+    """The gateway retries every 10 ms per viewer: a failed open must cost nothing."""
+
+    @pytest.fixture
+    def path(self):
+        path = f"/dev/shm/conecsa-test-proc-{uuid.uuid4().hex[:8]}"
+        yield path
+        if os.path.exists(path):
+            os.unlink(path)
+
+    @pytest.mark.parametrize("size", [0, 16, 4096])
+    def test_a_segment_still_being_created_leaks_no_descriptor(self, path, size, caplog):
+        with open(path, "wb") as f:
+            f.write(b"\0" * size)
+        reader = ProcessedFrameReader(shm_name=os.path.basename(path))
+        before = len(os.listdir("/proc/self/fd"))
+        for _ in range(20):
+            assert reader.get_latest(0) is None
+        assert len(os.listdir("/proc/self/fd")) <= before
+        assert not caplog.records, "not a fault: nothing to log at 100 Hz"
+        os.unlink(path)
+        writer = ProcessedFrameWriter(shm_name=os.path.basename(path), slot_bytes=4096)
+        writer.publish(b"jpeg")
+        got = reader.get_latest(0)
+        assert got is not None and got[0] == b"jpeg"
+        reader.close()
+        writer.close()
+
+    def test_a_failing_mapping_leaks_no_descriptor(self, path, monkeypatch):
+        with open(path, "wb") as f:
+            f.write(b"\0" * 4096)
+        reader = ProcessedFrameReader(shm_name=os.path.basename(path))
+
+        def fail(*_a, **_k):
+            raise OSError("cannot map")
+
+        monkeypatch.setattr(processed_ring.mmap, "mmap", fail)
+        before = len(os.listdir("/proc/self/fd"))
+        for _ in range(20):
+            assert reader.get_latest(0) is None
+        assert len(os.listdir("/proc/self/fd")) <= before
+
+
+class TestProducerRestart:
+    """A viewer keeps its cursor across a producer restart and must go on
+    getting frames at once, not after the old run's frame count."""
+
+    def _viewers(self, reader, frame):
+        """Two viewers at different points of the first run."""
+        first = reader.get_latest(0)
+        assert first is not None and first[0] == frame
+        return [first[1], first[1] - 6]
+
+    @pytest.mark.parametrize("slot_bytes", [4096, 8192, 2048])
+    def test_every_viewer_gets_the_first_new_frame(self, ring, slot_bytes):
+        writer, reader = ring
+        for n in range(10):
+            writer.publish(b"old-%d" % n)
+        cursors = self._viewers(reader, b"old-9")
+        restarted = ProcessedFrameWriter(shm_name=writer._name, slot_bytes=slot_bytes)
+        # The last frame of the previous run is not replayed as a new one.
+        assert all(reader.get_latest(c) is None for c in cursors)
+        for n in range(12):  # equal counters included
+            restarted.publish(b"new-%d" % n)
+            for i, cursor in enumerate(cursors):
+                got = reader.get_latest(cursor)
+                assert got is not None and got[0] == b"new-%d" % n
+                assert got[1] > cursor
+                cursors[i] = got[1]
+        restarted.close()
+
+    def test_restarts_in_a_row_keep_the_cursor_increasing(self, ring):
+        writer, reader = ring
+        cursor = 0
+        for run, slot_bytes in enumerate([4096, 8192, 8192, 4096, 4096]):
+            producer = ProcessedFrameWriter(shm_name=writer._name, slot_bytes=slot_bytes)
+            for n in range(3):
+                producer.publish(b"%d-%d" % (run, n))
+                got = reader.get_latest(cursor)
+                assert got is not None and got[0] == b"%d-%d" % (run, n) and got[1] > cursor
+                cursor = got[1]
+            producer.close()
+
+    def test_a_segment_that_goes_away_and_comes_back(self, ring):
+        writer, reader = ring
+        writer.publish(b"old")
+        got = reader.get_latest(0)
+        assert got is not None
+        os.unlink(f"/dev/shm/{writer._name}")
+        assert reader.get_latest(got[1]) is None and not reader.is_available()
+        restarted = ProcessedFrameWriter(shm_name=writer._name, slot_bytes=4096)
+        restarted.publish(b"new")
+        again = reader.get_latest(got[1])
+        assert again is not None and again[0] == b"new"
+        restarted.close()
+
+    def test_a_crash_inside_a_publication_is_closed(self, ring):
+        writer, reader = ring
+        writer.publish(b"old")
+        struct.pack_into("<Q", writer._mm, _OFF_WRITE_SEQ, writer._seq + 1)
+        restarted = ProcessedFrameWriter(shm_name=writer._name, slot_bytes=4096)
+        restarted.publish(b"new")
+        got = reader.get_latest(2)
+        assert got is not None and got[0] == b"new" and got[1] % 2 == 0
+        restarted.close()

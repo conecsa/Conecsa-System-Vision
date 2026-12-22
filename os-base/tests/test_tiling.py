@@ -11,6 +11,7 @@ actually produces.
 """
 import numpy as np
 import pytest
+from conecsa_common import tiling
 from conecsa_common.tiling import (
     Tile,
     auto_tile,
@@ -458,3 +459,76 @@ class TestMergeTilesGrouped:
             self._group([[0, 0, 1, 1]], [0.5, 0.4], [0], [0])
         with pytest.raises(ValueError):
             self._group([[0, 0, 1, 1]], [0.5], [0], [0], iou_threshold=1.5)
+
+
+class TestFragmentMatches:
+    """Overlaps are computed only between the boxes at a tile overlap."""
+
+    @staticmethod
+    def _row_of_tiles(count, stride=500):
+        return [Tile(i * stride, 0, i * stride + 640, 640) for i in range(count)]
+
+    @staticmethod
+    def _all_pairs(boxes, classes, tile_ids, tiles, iou_t, ios_t):
+        """The pairwise rule, one pair at a time."""
+        n = len(boxes)
+        match = np.zeros((n, n), dtype=bool)
+
+        def clip(box, band):
+            return (max(box[0], band.x0), max(box[1], band.y0),
+                    min(box[2], band.x1), min(box[3], band.y1))
+
+        def area(box):
+            return max(0.0, box[2] - box[0]) * max(0.0, box[3] - box[1])
+
+        def shared(a, b):
+            return area((max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3])))
+
+        for i in range(n):
+            for j in range(n):
+                if tile_ids[i] == tile_ids[j] or classes[i] != classes[j]:
+                    continue
+                band = tile_overlap(tiles[tile_ids[i]], tiles[tile_ids[j]])
+                if band is None:
+                    continue
+                a, b = clip(boxes[i], band), clip(boxes[j], band)
+                if not (a[0] < a[2] and a[1] < a[3] and b[0] < b[2] and b[1] < b[3]):
+                    continue
+                inter = shared(boxes[i], boxes[j])
+                iou = inter / (area(boxes[i]) + area(boxes[j]) - inter)
+                ios = shared(a, b) / min(area(a), area(b))
+                match[i, j] = iou >= iou_t or ios >= ios_t
+        return match
+
+    @pytest.mark.parametrize("seed", range(4))
+    def test_random_boxes_match_the_pairwise_rule(self, seed):
+        rng = np.random.default_rng(seed)
+        tiles = [Tile(0, 0, 640, 640), Tile(500, 0, 1140, 640),
+                 Tile(0, 500, 640, 1140), Tile(500, 500, 1140, 1140)]
+        tile_ids = rng.integers(0, 4, 80)
+        corner = rng.uniform(380, 700, (80, 2))
+        boxes = np.hstack([corner, corner + rng.uniform(5, 200, (80, 2))])
+        classes = rng.integers(0, 2, 80)
+        got = tiling._fragment_matches(boxes, classes, tile_ids, tiles, 0.5, 0.5)
+        want = self._all_pairs(boxes, classes, tile_ids, tiles, 0.5, 0.5)
+        assert want.any() and np.array_equal(got, want)
+
+    def test_boxes_away_from_every_overlap_are_never_compared(self, monkeypatch):
+        compared = []
+        real = tiling.iou_matrix
+
+        def spy(a, b):
+            compared.append((len(a), len(b)))
+            return real(a, b)
+
+        monkeypatch.setattr(tiling, "iou_matrix", spy)
+        tiles = self._row_of_tiles(4)
+        # 100 boxes in the middle of each tile, and one pair on one overlap.
+        boxes = [[t.x0 + 200 + k, 10, t.x0 + 220 + k, 30] for t in tiles for k in range(100)]
+        tile_ids = [i for i in range(4) for _ in range(100)]
+        boxes += [[510, 300, 600, 400], [512, 300, 600, 400]]
+        tile_ids += [0, 1]
+        groups = merge_tiles_grouped(np.asarray(boxes, float), np.ones(402),
+                                     np.zeros(402, int), tile_ids, tiles)
+        assert [400, 401] in groups and len(groups) == 401
+        assert compared == [(1, 1)]

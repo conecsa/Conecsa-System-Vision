@@ -59,3 +59,37 @@ class TestWaitForChanges:
         _v, _events, stats_version, stats, changed = svc.wait_for_changes(0, None, 0.05)
         assert changed is False
         assert stats_version is None
+
+
+class TestSlowSubscriber:
+    """A subscriber behind the replay buffer must reconcile, not skip events."""
+
+    @staticmethod
+    def _bus(published, capacity=2):
+        svc = EventService(history_limit=capacity)
+        for n in range(published):
+            svc.publish(f"e{n + 1}")
+        return svc
+
+    def test_an_evicted_event_becomes_a_snapshot(self):
+        version, events, *_ = self._bus(3).wait_for_changes(0, None, 0.1)
+        assert version == 3
+        assert [(e["type"], e["version"]) for e in events] == [("state_snapshot", 3)]
+
+    def test_the_oldest_kept_event_is_still_replayed(self):
+        _v, events, *_ = self._bus(3).wait_for_changes(1, None, 0.1)
+        assert [e["type"] for e in events] == ["e2", "e3"]
+
+    def test_a_cursor_ahead_of_the_bus_reconciles(self):
+        version, events, *_ = self._bus(1).wait_for_changes(9, None, 0.1)
+        assert version == 1
+        assert [e["type"] for e in events] == ["state_snapshot"]
+
+    def test_stats_are_delivered_beside_the_snapshot_and_alone(self):
+        svc = self._bus(3)
+        svc.publish_stats({"fps": 30})
+        version, events, stats_version, stats, _ = svc.wait_for_changes(0, 0, 0.1)
+        assert [e["type"] for e in events] == ["state_snapshot"] and stats == {"fps": 30}
+        svc.publish_stats({"fps": 31})
+        _v, events, _sv, stats, _ = svc.wait_for_changes(version, stats_version, 0.1)
+        assert events == [] and stats == {"fps": 31}

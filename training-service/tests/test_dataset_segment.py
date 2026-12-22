@@ -5,6 +5,7 @@
 """Segmentation datasets: polygon label rows, the label-kind exclusion,
 normalization, class removal, replication, the tiled split and the export →
 import round trip."""
+import itertools
 import os
 import zipfile
 from types import SimpleNamespace
@@ -48,8 +49,13 @@ def ds(tmp_path):
     return _service(tmp_path)
 
 
+_serial = itertools.count()
+
+
 def _add(ds, *rings, name="bolt"):
-    return ds.add_labeled_image(_jpeg(), [], polygons=[NamedPolygon(name, r) for r in rings])
+    # Trailing bytes differ: a different photo every call.
+    return ds.add_labeled_image(_jpeg() + b"%08d" % next(_serial), [],
+                                polygons=[NamedPolygon(name, r) for r in rings])
 
 
 def _rows(path):
@@ -171,6 +177,19 @@ class TestDatasetOps:
         rows = [row for name in os.listdir(labels_dir)
                 for row in _rows(os.path.join(labels_dir, name))]
         assert rows and all(len(r) >= 7 and len(r) % 2 == 1 for r in rows)
+
+    def test_the_tiles_of_a_replicated_photo_stay_on_one_side(self, ds):
+        for _ in range(4):
+            ds.replicate_image(_add(ds, U_SHAPE).image_id, 3)
+        split = ds.build_split("job1", tile="auto")
+        root = os.path.dirname(split.yaml_path)
+        photo = {e.image_id: ds.get_image_bytes(e.image_id) for e in ds.list_images()}
+        sides = [{photo[name.rsplit("_t", 1)[0]]
+                  for name in os.listdir(os.path.join(root, side, "images"))}
+                 for side in ("train", "valid")]
+        assert (len(sides[0]), len(sides[1])) == (3, 1) and not sides[0] & sides[1]
+        # The validation photo is there once: the one tile its ring reaches.
+        assert split.valid_count == 1
 
     def test_the_export_reimports_as_segmentation_with_the_rings(self, ds, tmp_path):
         _add(ds, U_SHAPE)

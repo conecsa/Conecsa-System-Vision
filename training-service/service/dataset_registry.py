@@ -33,6 +33,8 @@ logger = logging.getLogger(__name__)
 
 # A dataset being deleted is renamed to this prefix first (see delete()).
 _TOMBSTONE_PREFIX = ".deleting-"
+# A dataset being imported is built under this prefix (see import_zip()).
+_STAGING_PREFIX = ".import-"
 
 
 class DatasetRegistry:
@@ -51,6 +53,7 @@ class DatasetRegistry:
         os.makedirs(config.runs_dir, exist_ok=True)
         self._migrate_legacy()
         self._sweep_tombstones()
+        self._sweep_staging()
         self._scan()
 
     # ── startup ───────────────────────────────────────────────────────────────
@@ -87,6 +90,23 @@ class DatasetRegistry:
             except OSError as exc:
                 logger.warning("Dataset tombstone %s still cannot be removed: %s", entry, exc)
 
+    def _sweep_staging(self) -> None:
+        """Reclaim imports that a stop interrupted (see import_zip()).
+
+        A staging directory only exists while its import runs, and no import
+        survives a restart, so whatever is left at start-up is an abandoned
+        copy of the uploaded images holding storage nobody can see.
+        """
+        for entry in os.listdir(self._config.datasets_dir):
+            if not entry.startswith(_STAGING_PREFIX):
+                continue
+            path = os.path.join(self._config.datasets_dir, entry)
+            try:
+                shutil.rmtree(path)
+                logger.info("Removed interrupted dataset import %s", entry)
+            except OSError as exc:
+                logger.warning("Interrupted dataset import %s cannot be removed: %s", entry, exc)
+
     def _scan(self) -> None:
         """Scan."""
         for entry in os.listdir(self._config.datasets_dir):
@@ -117,13 +137,20 @@ class DatasetRegistry:
         return os.path.join(self._config.datasets_dir, dataset_id)
 
     def _publish(self) -> None:
-        """Publish."""
+        """Announce that the dataset list changed.
+
+        The event is an invalidation carrying ids only, in no particular
+        order: their metadata would mean reading every label file of every
+        dataset, on each create, rename and delete.
+        """
         if self._events is None:
             return
+        with self._lock:
+            dataset_ids = list(self._datasets)
         try:
             self._events.publish(
                 "datasets_changed", keys=["datasets"],
-                data={"datasets": [d["dataset_id"] for d in self.list()]},
+                data={"datasets": dataset_ids},
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("Could not publish datasets event: %s", exc)
@@ -169,9 +196,14 @@ class DatasetRegistry:
     def rename(self, dataset_id: str, name: str) -> dict:
         """Rename."""
         ds = self.get(dataset_id)
-        ds.rename(name)
+        # One critical section for the write and the read-back: a delete
+        # cannot land between them (it needs this lock) and a rename that
+        # lost the race to one is refused by the handle.
+        with ds.exclusive():
+            ds.rename(name)
+            meta = ds.meta()
         self._publish()
-        return ds.meta()
+        return meta
 
     def freeze(self, dataset_id: str) -> DatasetService:
         """Atomically claim a dataset for a training job.
@@ -207,11 +239,19 @@ class DatasetRegistry:
         dataset after a restart. The rmtree of the tombstone runs outside the
         lock; if it fails the error is reported and the next restart's
         ``_sweep_tombstones`` retries it.
+
+        A caller may still hold the handle ``get()`` returned before the
+        deletion (a rename, a label save). The dataset's own write lock is
+        therefore held across the rename — any write in flight finishes
+        first — and the handle is marked removed before the lock is
+        released, so a write that was waiting is refused instead of
+        recreating the directory, which the next start would load as a
+        dataset with no images. Lock order is dataset, then registry; no
+        path takes them the other way round.
         """
-        self._check_id(dataset_id)
-        with self._lock:
-            ds = self._datasets.get(dataset_id)
-            if ds is None:
+        ds = self.get(dataset_id)
+        with ds.exclusive(), self._lock:
+            if self._datasets.get(dataset_id) is not ds:
                 raise DatasetError(f"Dataset '{dataset_id}' not found")
             if ds.frozen:
                 raise DatasetError("Dataset is locked while a training job is running")
@@ -227,6 +267,7 @@ class DatasetRegistry:
             except OSError as exc:
                 raise DatasetError(f"Dataset could not be deleted: {exc}") from exc
             self._datasets.pop(dataset_id, None)
+            ds.mark_removed()
         self._publish()
         if tombstone is None:
             return
@@ -240,16 +281,19 @@ class DatasetRegistry:
     def import_zip(self, name: str, zip_path: str, task: str = "detect") -> dict:
         """Validate + normalize an uploaded YOLO-format ZIP into a new dataset.
 
-        The dataset is staged next to its final location and only becomes
-        visible (registered) after an atomic rename, so a failed import never
-        leaves a half-imported dataset behind. Images are normalized into the
-        configured storage geometry (``DATASET_IMG_SIZE``), which is recorded
-        in the new dataset's meta.json with its ``task``; an archive labeled
-        for another task is refused by the importer.
+        The dataset is staged next to its final location, complete with its
+        meta.json, and only becomes visible (registered) after one atomic
+        rename: at every instant the final directory either does not exist or
+        is a whole dataset the next start loads. A stop before the rename
+        leaves only the staging directory, which ``_sweep_staging`` reclaims
+        at start-up; a failure removes it here. Images are normalized into
+        the configured storage geometry (``DATASET_IMG_SIZE``), which is
+        recorded in the new dataset's meta.json with its ``task``; an archive
+        labeled for another task is refused by the importer.
         """
         name = validate_dataset_name(name)
         dataset_id = str(uuid.uuid4())
-        staging = os.path.join(self._config.datasets_dir, f".import-{dataset_id}")
+        staging = os.path.join(self._config.datasets_dir, f"{_STAGING_PREFIX}{dataset_id}")
         try:
             import_dataset_zip(
                 zip_path, staging,
@@ -257,6 +301,10 @@ class DatasetRegistry:
                 max_total_mb=self._config.MAX_DATASET_UPLOAD_MB,
                 task=task,
             )
+            # The metadata is part of what gets published: a directory of
+            # images without it is skipped by the scan and never reclaimed.
+            DatasetService(dataset_id, staging, self._config).write_meta(
+                name, created_at=time.time(), geometry=self._geometry(), task=task)
             root = self._dataset_root(dataset_id)
             os.rename(staging, root)
             fsync_dir(self._config.datasets_dir)
@@ -264,7 +312,6 @@ class DatasetRegistry:
             shutil.rmtree(staging, ignore_errors=True)
             raise
         ds = DatasetService(dataset_id, root, self._config)
-        ds.write_meta(name, created_at=time.time(), geometry=self._geometry(), task=task)
         with self._lock:
             self._datasets[dataset_id] = ds
         self._publish()

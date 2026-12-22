@@ -119,11 +119,18 @@ pub struct LabelsResponse {
     pub polygons: Vec<LabelPolygon>,
     #[serde(default)]
     pub image_class: Option<u32>,
+    /// How many class removals the ids come after (absent on an older backend).
+    #[serde(default)]
+    pub class_revision: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ClassesResponse {
     pub classes: Vec<String>,
+    /// The index of every class removed so far, in order: what brings ids of
+    /// an older list to this one (absent on an older backend).
+    #[serde(default)]
+    pub removed: Option<Vec<usize>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -505,8 +512,10 @@ pub async fn set_training_labels(
     dataset_id: &str,
     image_id: &str,
     boxes: &[LabelBox],
+    class_revision: usize,
 ) -> Result<SimpleResult, String> {
-    let body = serde_json::json!({ "boxes": boxes }).to_string();
+    let body =
+        serde_json::json!({ "boxes": boxes, "class_revision": class_revision }).to_string();
     fetch_api(
         &format!(
             "/api/v1/training/datasets/{}/images/{}/labels",
@@ -518,13 +527,17 @@ pub async fn set_training_labels(
     .await
 }
 
-/// Replace a segmentation image's rings (an empty list clears them).
+/// Replace a segmentation image's rings (an empty list clears them). The label
+/// saves name the class numbering their ids belong to (`class_revision`): the
+/// device moves an older one to the current numbering.
 pub async fn set_training_polygons(
     dataset_id: &str,
     image_id: &str,
     polygons: &[LabelPolygon],
+    class_revision: usize,
 ) -> Result<SimpleResult, String> {
-    let body = serde_json::json!({ "polygons": polygons }).to_string();
+    let body =
+        serde_json::json!({ "polygons": polygons, "class_revision": class_revision }).to_string();
     fetch_api(
         &format!(
             "/api/v1/training/datasets/{}/images/{}/labels",
@@ -541,8 +554,10 @@ pub async fn set_training_image_class(
     dataset_id: &str,
     image_id: &str,
     image_class: Option<u32>,
+    class_revision: usize,
 ) -> Result<SimpleResult, String> {
-    let body = serde_json::json!({ "image_class": image_class }).to_string();
+    let body = serde_json::json!({ "image_class": image_class, "class_revision": class_revision })
+        .to_string();
     fetch_api(
         &format!(
             "/api/v1/training/datasets/{}/images/{}/labels",
@@ -577,8 +592,9 @@ pub async fn rename_training_class(
     dataset_id: &str,
     index: usize,
     name: &str,
+    class_revision: usize,
 ) -> Result<ClassesResponse, String> {
-    let body = serde_json::json!({ "name": name }).to_string();
+    let body = serde_json::json!({ "name": name, "class_revision": class_revision }).to_string();
     fetch_api(
         &format!("/api/v1/training/datasets/{}/classes/{}", dataset_id, index),
         "PUT",
@@ -587,12 +603,16 @@ pub async fn rename_training_class(
     .await
 }
 
+/// Remove the class `name` at `index`; refused when another class is at that
+/// index by now (a removal whose answer was lost, another client).
 pub async fn remove_training_class(
     dataset_id: &str,
     index: usize,
+    name: &str,
 ) -> Result<ClassesResponse, String> {
+    let name = String::from(js_sys::encode_uri_component(name));
     fetch_api(
-        &format!("/api/v1/training/datasets/{}/classes/{}", dataset_id, index),
+        &format!("/api/v1/training/datasets/{dataset_id}/classes/{index}?name={name}"),
         "DELETE",
         None,
     )

@@ -23,6 +23,13 @@ that finds it brings the access point back whatever the wired port's state,
 retrying until it succeeds or an admin start or stop takes over. Nothing turns
 the access point off by itself.
 
+With ``AP_WIRED`` (``wired=True``; see wired_ap.py) the access point stands on
+the wired network itself: the file gives the radio the wired port's address
+without a prefix route, keeps the DHCP server (its pool inside that subnet, a
+host route per pool address), and turns on proxy ARP and forwarding; there is
+no subnet of its own to check for overlaps, and the wired port must carry a
+configured address — not a link-local one — for a restore as well as a start.
+
 ``DescribeLink`` reports DHCP leases as
 ``DHCPServer.Leases[] = {ClientId: bytes, Address: bytes, Hostname: str,
 ExpirationUSec: int}``. Client ids beginning with ``0x01`` carry the station's
@@ -41,6 +48,7 @@ from typing import Callable
 from conecsa_common.atomic import atomic_write_bytes, atomic_write_json, fsync_dir, read_json
 
 from . import networkd
+from .wired_ap import PORT_LINES, pool_routes, wired_address
 from .wpa import WpaCtrl, WpaError, encode_psk, encode_ssid
 
 logger = logging.getLogger(__name__)
@@ -62,6 +70,9 @@ AUTO_CHANNEL = 0
 _AP_TIMEOUT_S = 15.0
 _ADDRESS_TIMEOUT_S = 10.0
 _POLL_S = 0.5
+# A wired change under a running access point: how long the port may take to
+# show its new address (for DHCP, a lease acquired after the change).
+_WIRED_SETTLE_TIMEOUT_S = 15.0
 _DHCP_POOL_OFFSET = 10
 _DHCP_POOL_SIZE = 20
 # After a restart the access point is retried until it comes back: every
@@ -118,9 +129,37 @@ def _validate_request(ssid: str, passphrase: str, channel: int) -> str | None:
     return None
 
 
-def _network_file(iface: str, cidr: str) -> bytes:
+def _network_file(iface: str, cidr: str, wired: bool = False) -> bytes:
     """The volatile networkd file: taken only while the link is an access
-    point, dropped by networkd itself when the radio returns to station mode."""
+    point, dropped by networkd itself when the radio returns to station mode.
+    On the wired network the address is the port's, routed by proxy ARP."""
+    if wired:
+        address, prefix = cidr.split("/")
+        routes = "".join(f"\n[Route]\nDestination={dest}\n"
+                         for dest in pool_routes(address, int(prefix), _DHCP_POOL_OFFSET, _DHCP_POOL_SIZE))
+        return (
+            "[Match]\n"
+            f"Name={iface}\n"
+            "WLANInterfaceType=ap\n"
+            "\n"
+            "[Network]\n"
+            "DHCPServer=yes\n"
+            "IPv4ProxyARP=yes\n"
+            "IPForward=ipv4\n"
+            "LinkLocalAddressing=no\n"
+            "IPv6AcceptRA=no\n"
+            "\n"
+            "[Address]\n"
+            f"Address={cidr}\n"
+            # The wired port keeps the subnet; the radio only reaches the pool, host by host.
+            "AddPrefixRoute=false\n"
+            "\n"
+            "[DHCPServer]\n"
+            f"PoolOffset={_DHCP_POOL_OFFSET}\n"
+            f"PoolSize={_DHCP_POOL_SIZE}\n"
+            "EmitDNS=no\n"
+            + routes
+        ).encode()
     return (
         "[Match]\n"
         f"Name={iface}\n"
@@ -148,8 +187,13 @@ class ApAgent:
                  now: Callable[[], float] = time.monotonic,
                  wpa_factory: Callable[[str], WpaCtrl] = WpaCtrl,
                  state_path: str = AP_STATE_PATH,
-                 spawn: Callable[[Callable[[], None]], None] | None = None):
+                 spawn: Callable[[Callable[[], None]], None] | None = None,
+                 wired: bool = False):
         self._discover = discover
+        self._wired = wired
+        # The address the running access point was given: the configured
+        # CIDR, or on the wired network the port's address at start time.
+        self._active_cidr: str | None = None
         self._run_dir = run_dir
         self._state_path = state_path
         self._spawn = spawn or (lambda fn: threading.Thread(target=fn, name="ap-restore", daemon=True).start())
@@ -167,6 +211,149 @@ class ApAgent:
         self._frequency = 0
         self._net_id: str | None = None
         self._message = ""
+
+    # ── the wired port's side (AP_WIRED) ────────────────────────────────────
+
+    @property
+    def wired(self) -> bool:
+        """Whether the access point stands on the wired network."""
+        return self._wired
+
+    def port_lines(self) -> list[str]:
+        """The ``[Network]`` lines the wired port's managed file must keep
+        whatever its address: without them the stations stop at the device."""
+        return list(PORT_LINES) if self._wired else []
+
+    def wired_lease(self) -> int | None:
+        """The stamp of the wired port's DHCP lease right now, or ``None``.
+
+        Taken *before* the port is reconfigured and handed to
+        ``follow_wired``, it tells the lease the change produced from the one
+        it replaced. ``None`` when there is no lease to tell apart or the
+        access point is not running on the wired network."""
+        if not self._wired:
+            return None
+        with self._lock:
+            if not self._active:
+                return None
+        wired = self._discover().get("wired")
+        if not wired:
+            return None
+        try:
+            lease = networkd.dhcp4_lease(networkd.describe_link(wired[0]))
+        except Exception:  # noqa: BLE001 - no reading is "no lease to tell apart"
+            return None
+        return lease[2] if lease else None
+
+    def follow_wired(self, expected: str | None = None,
+                     lease_before: int | None = None) -> tuple[bool, str]:
+        """The wired port's configuration was just re-applied: move a running
+        access point to the port's address. Returns ``(ok, message)``.
+
+        The access point's file carries the port's address, a DHCP pool and
+        one host route per pool address, all chosen at start; a port that
+        changed address or prefix leaves them pointing into the old subnet,
+        with the stations still associated. ``expected`` is the ``ip/prefix``
+        a static configuration asked for. For DHCP the address is not known
+        in advance and the previous one may still be on the port for a while,
+        so only a lease networkd finished applying *and* acquired after the
+        change counts: one whose stamp differs from ``lease_before`` (see
+        ``wired_lease``). Nothing is
+        done when the access point is off or the address did not change. On
+        any failure the access point keeps (or gets back) its previous file
+        and the caller restores the port.
+        """
+        if not self._wired:
+            return True, ""
+        with self.radio:
+            with self._lock:
+                active, previous = self._active, self._active_cidr
+            if not active:
+                return True, ""
+            links = self._discover()
+            wifi = links.get("wifi")
+            if not wifi:
+                return False, "The access point's wireless interface is gone"
+            cidr = self._settled_wired_cidr(links, expected, lease_before)
+            if cidr is None:
+                waited = ("a DHCP lease" if expected is None else "its address")
+                return False, (f"The wired port did not get {waited} on its network (a link-local "
+                               "address does not count), and the access point shares that network")
+            if cidr == previous:
+                return True, ""
+            error = self._pool_error(cidr)
+            if error:
+                return False, error
+            ifindex, iface = wifi
+            try:
+                self._apply_wired_cidr(ifindex, iface, cidr)
+                if not self._await(lambda: self._has_address(ifindex), _ADDRESS_TIMEOUT_S):
+                    raise RuntimeError("networkd did not configure the access point address")
+                if not self._await(lambda: self._dhcp_server_ready(ifindex), _ADDRESS_TIMEOUT_S):
+                    raise RuntimeError("networkd did not start the DHCP server")
+            except Exception as exc:  # noqa: BLE001 - every failure puts the old file back
+                logger.error("access point could not move to %s: %s; keeping %s", cidr, exc, previous)
+                if previous:
+                    try:
+                        self._apply_wired_cidr(ifindex, iface, previous)
+                    except Exception as err:  # noqa: BLE001
+                        logger.error("could not restore the access point network file: %s", err)
+                return False, f"The access point could not move to the port's new address: {exc}"
+            message = ("The access point moved to the wired port's new address; "
+                       "joined stations must reconnect to get a new lease")
+            with self._lock:
+                self._message = message
+            logger.info("access point moved from %s to %s with the wired port", previous, cidr)
+            return True, message
+
+    def _settled_wired_cidr(self, links: dict, expected: str | None,
+                            lease_before: int | None) -> str | None:
+        found: list[str] = []
+
+        def settled() -> bool:
+            if expected is not None:
+                if self._wired_cidr(links) != expected:
+                    return False
+                found.append(expected)
+                return True
+            cidr = self._fresh_lease_cidr(links, lease_before)
+            if cidr is None:
+                return False
+            found.append(cidr)
+            return True
+
+        return found[-1] if self._await(settled, _WIRED_SETTLE_TIMEOUT_S) else None
+
+    @staticmethod
+    def _fresh_lease_cidr(links: dict, lease_before: int | None) -> str | None:
+        """The port's DHCP address once its lease is not the one before the change."""
+        wired = links.get("wired")
+        if not wired:
+            return None
+        try:
+            lease = networkd.dhcp4_lease(networkd.describe_link(wired[0]))
+        except Exception as exc:  # noqa: BLE001
+            logger.error("cannot describe the wired link while the access point follows it: %s", exc)
+            return None
+        if lease is None or lease[2] == lease_before or lease[0].startswith("169.254."):
+            return None
+        return f"{lease[0]}/{lease[1]}"
+
+    @staticmethod
+    def _pool_error(cidr: str) -> str | None:
+        """Why the port's network cannot hold the access point's DHCP pool."""
+        address, prefix = cidr.split("/")
+        if not pool_routes(address, int(prefix), _DHCP_POOL_OFFSET, _DHCP_POOL_SIZE):
+            return (f"The wired network {cidr} is too small for the access point's address pool "
+                    f"(it starts at host {_DHCP_POOL_OFFSET})")
+        return None
+
+    def _apply_wired_cidr(self, ifindex: int, iface: str, cidr: str) -> None:
+        atomic_write_bytes(self._path(iface), _network_file(iface, cidr, True), mode=0o644)
+        with self._lock:
+            self._active_cidr = cidr
+        networkd.reload()
+        networkd.reconfigure_link(ifindex)
 
     # ── read ────────────────────────────────────────────────────────────────
 
@@ -201,7 +388,7 @@ class ApAgent:
         return out
 
     def _ap_address(self, link: dict) -> tuple[str, int] | None:
-        want = str(ipaddress.ip_interface(self._cidr).ip)
+        want = str(ipaddress.ip_interface(self._active_cidr or self._cidr).ip)
         for entry in link.get("Addresses", []) or []:
             if entry.get("Family") == networkd._AF_INET:
                 ip = networkd._bytes_to_ipv4(entry.get("Address"))
@@ -303,9 +490,22 @@ class ApAgent:
         if not restored and not self._wired_ready(links):
             return self._fail("The wired port needs a link and an address first: the access point "
                               "takes the radio off the Wi-Fi network")
-        overlap = self._overlap(links)
-        if overlap:
-            return self._fail(overlap)
+        if self._wired:
+            # The radio takes the port's address: there is no subnet of its
+            # own to check, and a link-local port would put the stations on
+            # a network nobody else is on.
+            cidr = self._wired_cidr(links)
+            if not cidr:
+                return self._fail("The wired port needs an address on its network first (a link-local "
+                                  "one does not count): the access point shares that network")
+            pool_error = self._pool_error(cidr)
+            if pool_error:
+                return self._fail(pool_error)
+        else:
+            overlap = self._overlap(links)
+            if overlap:
+                return self._fail(overlap)
+            cidr = self._cidr
         try:
             ssid_arg, psk_arg = encode_ssid(ssid), encode_psk(psk)
         except WpaError as exc:
@@ -332,7 +532,9 @@ class ApAgent:
             #    World-readable on purpose: networkd runs as its own user and
             #    silently skips a file it cannot open, and the file holds an
             #    address and a pool, nothing secret.
-            atomic_write_bytes(path, _network_file(iface, self._cidr), mode=0o644)
+            atomic_write_bytes(path, _network_file(iface, cidr, self._wired), mode=0o644)
+            with self._lock:
+                self._active_cidr = cidr
             networkd.reload()
             # 2. An unsaved wpa block for the access point.
             net_id = wpa.add_network()
@@ -354,9 +556,13 @@ class ApAgent:
         except Exception as exc:  # noqa: BLE001 - every failure rolls back
             logger.error("access point start failed: %s; rolling back", exc)
             self._rollback(wpa, ifindex, iface, net_id)
+            with self._lock:
+                self._active_cidr = None
             return self._fail(f"{exc}; the radio is back in station mode")
 
         message = "Access point restored after a restart" if restored else "Access point started"
+        if self._wired:
+            message += " on the wired network"
         # A fresh start records the intent; a restore found it already there.
         # An intent that cannot be written must not leave an older one behind
         # for the next restart to bring back instead.
@@ -378,6 +584,19 @@ class ApAgent:
         with self._lock:
             self._message = message
         return {"success": False, "message": message}
+
+    @staticmethod
+    def _wired_cidr(links: dict) -> str | None:
+        """The wired port's configured address as ``ip/prefix``, or ``None``."""
+        wired = links.get("wired")
+        if not wired:
+            return None
+        try:
+            found = wired_address(networkd.describe_link(wired[0]))
+        except Exception as exc:  # noqa: BLE001
+            logger.error("cannot describe the wired link before starting the access point: %s", exc)
+            return None
+        return f"{found[0]}/{found[1]}" if found else None
 
     def _overlap(self, links: dict) -> str | None:
         """Why the access point subnet may not be used, or ``None``.
@@ -616,6 +835,7 @@ class ApAgent:
     def _teardown(self) -> None:
         with self._lock:
             self._active, self._ssid, self._frequency, self._net_id = False, "", 0, None
+            self._active_cidr = None
         links = self._discover()
         wifi = links.get("wifi")
         if not wifi:

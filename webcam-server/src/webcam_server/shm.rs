@@ -6,7 +6,7 @@
 //! protobuf-encoded config/health regions in the header (the camera SHM ring
 //! consumed by the inference-service and api-gateway).
 //!
-//! # Publication protocol (header version 3) — must match
+//! # Publication protocol (header version 4) — must match
 //! `os-base/conecsa_shm/camera_ring.py`
 //!
 //! `FRAME_WRITE_SEQ` is an odd/even generation counter (a seqlock):
@@ -23,6 +23,11 @@
 //! can lap a slow reader with only two slots) and they retry. The Python
 //! side has no fences; its contract is aligned 8-byte accesses plus that
 //! double-read validation.
+//!
+//! The config region runs the same protocol the other way round, on
+//! `CONFIG_WRITE_SEQ`: the consumer makes it odd, writes the payload and its
+//! size, and makes it even; [`ShmProducer::poll_config`] copies on an even
+//! value and takes the copy only if the value did not move meanwhile.
 
 use prost::Message;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
@@ -31,9 +36,10 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 const SHM_MAGIC: u32 = 0xC04E_5A01;
 /// Version 2 introduced the seqlock publication protocol (see the module
 /// docs); version 3 grew the config region to 4 KiB for the IP camera list
-/// and added `FORMAT_RAW_BGR`. Readers reject a mismatched version, so mixed
+/// and added `FORMAT_RAW_BGR`; version 4 made `CONFIG_WRITE_SEQ` an odd/even
+/// counter too. Readers reject a mismatched version, so mixed
 /// old/new services fail loudly instead of tearing frames.
-const SHM_VERSION: u32 = 3;
+const SHM_VERSION: u32 = 4;
 const HEADER_SIZE: usize = 4352;
 const CONFIG_PAYLOAD_MAX: usize = 4096;
 const HEALTH_PAYLOAD_MAX: usize = 64;
@@ -319,32 +325,48 @@ impl ShmProducer {
     /// deserialized `CameraConfig` if the sequence counter advanced.
     /// Takes `&self`: the polling cursor is atomic, so no exclusive reference
     /// is needed.
+    ///
+    /// A publication in flight, or one that lands while the payload is copied,
+    /// is left for the next poll without being acknowledged: a config is only
+    /// ever decoded from a copy proven whole.
     pub fn poll_config(&self) -> Option<proto::CameraConfig> {
         unsafe {
             let seq = self.atomic_u32(off::CONFIG_WRITE_SEQ).load(Ordering::Acquire);
-            if seq == self.last_config_seq.load(Ordering::Relaxed) {
+            if !seq.is_multiple_of(2) || seq == self.last_config_seq.load(Ordering::Relaxed) {
                 return None;
             }
-            self.last_config_seq.store(seq, Ordering::Relaxed);
 
             let size = Self::read_u32(self.ptr, off::CONFIG_SIZE) as usize;
+            let mut payload = vec![0u8; size.min(CONFIG_PAYLOAD_MAX)];
+            std::ptr::copy_nonoverlapping(
+                self.ptr.add(off::CONFIG_PAYLOAD),
+                payload.as_mut_ptr(),
+                payload.len(),
+            );
+            fence(Ordering::Acquire);
+            if self.atomic_u32(off::CONFIG_WRITE_SEQ).load(Ordering::Relaxed) != seq {
+                return None;
+            }
+
+            // Whole, so handled for good, even if its content is unusable.
+            self.last_config_seq.store(seq, Ordering::Relaxed);
             if size == 0 || size > CONFIG_PAYLOAD_MAX {
                 return None;
             }
-
-            let payload =
-                std::slice::from_raw_parts(self.ptr.add(off::CONFIG_PAYLOAD), size);
-            proto::CameraConfig::decode(payload).ok()
+            proto::CameraConfig::decode(payload.as_slice()).ok()
         }
     }
 
-    /// What the consumer does in `CameraRingReader.write_config_bytes`:
-    /// payload, then size, then the sequence bump. Tests only.
+    /// What the consumer does in `CameraRingReader.write_config_bytes`: the
+    /// sequence odd, payload, size, the sequence even. Tests only.
     #[cfg(test)]
     pub(crate) fn write_config_for_test(&self, cfg: &proto::CameraConfig) {
         let buf = cfg.encode_to_vec();
         assert!(buf.len() <= CONFIG_PAYLOAD_MAX, "test config exceeds the region");
         unsafe {
+            self.atomic_u32(off::CONFIG_WRITE_SEQ)
+                .fetch_add(1, Ordering::Relaxed);
+            fence(Ordering::Release);
             std::ptr::copy_nonoverlapping(
                 buf.as_ptr(),
                 self.ptr.add(off::CONFIG_PAYLOAD),
@@ -493,6 +515,66 @@ mod tests {
         assert_eq!(shm.poll_config(), None);
     }
 
+    #[test]
+    fn a_config_is_not_read_while_it_is_being_written() {
+        // A second config lands on the first one's bytes before its size.
+        let name = format!("conecsa-shm-config-open-test-{}", std::process::id());
+        let shm = ShmProducer::new(&name, 64, 64).expect("create segment");
+        let long = proto::CameraConfig {
+            source: Some(proto::CameraSource::Ip as i32),
+            ip_cameras: four_ip_cameras_at_their_maxima(),
+            ..Default::default()
+        };
+        let short = proto::CameraConfig { width: 640, ..Default::default() };
+        shm.write_config_for_test(&long);
+        let bytes = short.encode_to_vec();
+        unsafe {
+            let seq = shm.atomic_u32(off::CONFIG_WRITE_SEQ);
+            seq.fetch_add(1, Ordering::Release);
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                shm.ptr.add(off::CONFIG_PAYLOAD),
+                bytes.len(),
+            );
+            assert_eq!(shm.poll_config(), None, "half written");
+            assert_eq!(shm.poll_config(), None);
+            ShmProducer::write_u32(shm.ptr, off::CONFIG_SIZE, bytes.len() as u32);
+            seq.fetch_add(1, Ordering::Release);
+        }
+        assert_eq!(shm.poll_config(), Some(short), "left for a later poll, not lost");
+        assert_eq!(shm.poll_config(), None);
+    }
+
+    #[test]
+    fn alternating_configs_are_never_mixed() {
+        let name = format!("conecsa-shm-config-stress-test-{}", std::process::id());
+        let shm = Arc::new(ShmProducer::new(&name, 64, 64).expect("create segment"));
+        let long = proto::CameraConfig {
+            source: Some(proto::CameraSource::Ip as i32),
+            ip_cameras: four_ip_cameras_at_their_maxima(),
+            ..Default::default()
+        };
+        let short = proto::CameraConfig { width: 640, ..Default::default() };
+        let writer = {
+            let (shm, long, short) = (Arc::clone(&shm), long.clone(), short.clone());
+            std::thread::spawn(move || {
+                for _ in 0..20_000 {
+                    shm.write_config_for_test(&long);
+                    shm.write_config_for_test(&short);
+                }
+            })
+        };
+        while !writer.is_finished() {
+            if let Some(cfg) = shm.poll_config() {
+                assert!(cfg == long || cfg == short, "a mix of two configs was applied");
+            }
+        }
+        writer.join().expect("writer");
+        // The last one always arrives, unless the loop above already took it.
+        assert!(shm.poll_config().is_none_or(|cfg| cfg == short));
+        assert_eq!(shm.poll_config(), None);
+    }
+
     /// Fields 1-11 at `max`, no source or network fields.
     fn config_with_numbers_at(max: u32) -> proto::CameraConfig {
         proto::CameraConfig {
@@ -616,10 +698,10 @@ mod tests {
     }
 
     #[test]
-    fn the_header_declares_protocol_version_3() {
+    fn the_header_declares_protocol_version_4() {
         let name = format!("conecsa-shm-ver-test-{}", std::process::id());
         let shm = ShmProducer::new(&name, 64, 64).expect("create segment");
         let version = unsafe { ShmProducer::read_u32(shm.ptr, off::VERSION) };
-        assert_eq!(version, 3, "readers key mixed-version rejection on this");
+        assert_eq!(version, 4, "readers key mixed-version rejection on this");
     }
 }

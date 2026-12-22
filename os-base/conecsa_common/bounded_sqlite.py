@@ -23,13 +23,21 @@ audit trail. This base class owns their shared machinery:
 
 Subclasses provide the schema (``TABLE``, ``_create_schema``), the drain row
 shape (``SELECT_COLUMNS``, ``_row_to_record``) and their own write paths.
+
+Record age (see ``boot_clock``): the wall clock of this device is stepped by
+the hub, so every row also stores the boot and the monotonic clock of its
+capture (``_capture_stamp``; the columns are added to the subclass's table
+here), ``note_clock_sync`` keeps one sync anchor per boot, and each drained
+record carries ``age_s`` with the ``clock`` basis it was derived on.
 """
 import logging
 import os
 import sqlite3
 import threading
 import time
-from typing import Optional, Sequence
+from typing import Optional, Sequence, Tuple
+
+from . import boot_clock
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +64,8 @@ class BoundedSqliteQueue:
     #: How long to stay degraded after a failed reopen before trying again.
     DISABLE_COOLDOWN_S = 60.0
     _DISCARD_LOG_INTERVAL_S = 60.0
+    #: Sync anchors are refreshed at most this often (one small write each).
+    ANCHOR_INTERVAL_S = 30.0
 
     def __init__(self, db_path: str, max_records: int, max_bytes: int,
                  clock=time.monotonic):
@@ -70,6 +80,14 @@ class BoundedSqliteQueue:
         self._bytes = 0
         self._discarded_since_log = 0
         self._last_discard_log = 0.0
+        # Clock references for record ages; overridable in tests. The
+        # monotonic one is deliberately not ``clock`` (the scheduling clock a
+        # test may freeze): it must be the kernel's, comparable across the
+        # services of one boot.
+        self._wall = time.time
+        self._mono = time.monotonic
+        self._boot_id = boot_clock.boot_id
+        self._last_anchor: Optional[float] = None
         with self._lock:
             try:
                 self._open(recreate_on_error=True)
@@ -126,23 +144,60 @@ class BoundedSqliteQueue:
         """Rows currently buffered and awaiting the hub."""
         return 0 if self._disabled else self._count
 
+    def _capture_stamp(self) -> Tuple[str, float]:
+        """``(boot_id, monotonic)`` for a row being written now; subclasses
+        store it in the ``boot_id``/``captured_mono`` columns."""
+        return self._boot_id(), self._mono()
+
+    def note_clock_sync(self) -> None:
+        """The hub is in contact, so the wall clock is the hub's (it relays
+        its time on every poll): keep this boot's sync anchor current.
+
+        The anchor is what gives the records of this boot a trustworthy age
+        if they are still here after a reboot. Rate-limited; never raises.
+        """
+        if self._disabled:
+            return
+        mono = self._mono()
+        with self._lock:
+            if (self._last_anchor is not None
+                    and mono - self._last_anchor < self.ANCHOR_INTERVAL_S):
+                return
+            self._last_anchor = mono
+            boot = self._boot_id()
+            try:
+                self._db().execute(
+                    "INSERT OR REPLACE INTO clock_anchors (boot_id, mono, wall)"
+                    " VALUES (?, ?, ?)", (boot, mono, self._wall()))
+                # Anchors of boots with no row left have nothing to date.
+                self._db().execute(
+                    "DELETE FROM clock_anchors WHERE boot_id != ? AND boot_id NOT IN"
+                    f" (SELECT DISTINCT boot_id FROM {self.TABLE}"
+                    "  WHERE boot_id IS NOT NULL)", (boot,))
+                self._db().commit()
+            except sqlite3.Error:
+                self._handle_db_error("note_clock_sync")
+
     def list_backlog(self, limit: int = 0) -> dict:
         """One page of buffered records, oldest first.
 
-        ``device_now`` and each ``captured_at`` come from the same wall clock,
-        so the hub can rebase them onto its own timeline as relative offsets
-        even when this device's absolute clock is wrong (no RTC battery; see
-        os-base/agent/time_agent.py).
+        Each record carries ``age_s`` — how long before this page was built
+        it was captured — and ``clock``, the basis of that age
+        (``monotonic``, ``anchor`` or ``wall``; see ``boot_clock``). The hub
+        subtracts the age from its own clock and shows a ``wall`` timestamp
+        as uncertain. ``device_now`` and ``captured_at`` (this device's wall
+        clock, which the hub steps) stay for hubs that predate ``age_s``.
         """
         limit = max(1, min(int(limit) or self.DEFAULT_PAGE_LIMIT,
                            self.MAX_PAGE_LIMIT))
-        empty: dict = {"records": [], "device_now": time.time(), "pending": 0}
+        empty: dict = {"records": [], "device_now": self._wall(), "pending": 0}
         if self._disabled:
             return empty
         with self._lock:
             try:
                 cursor = self._db().execute(
-                    f"SELECT {', '.join(self.SELECT_COLUMNS)}"
+                    f"SELECT {', '.join(self.SELECT_COLUMNS)},"
+                    " boot_id, captured_mono"
                     f" FROM {self.TABLE} ORDER BY id ASC LIMIT ?",
                     (limit,),
                 )
@@ -159,13 +214,29 @@ class BoundedSqliteQueue:
                         page_bytes += size
                     rows.append(row)
                 pending = self._count
+                anchors = {boot: (mono, wall) for boot, mono, wall in self._db().execute(
+                    "SELECT boot_id, mono, wall FROM clock_anchors")}
+                # One instant for the whole page, read together.
+                boot, mono_now, wall_now = self._boot_id(), self._mono(), self._wall()
             except sqlite3.Error:
                 self._handle_db_error("list_backlog")
                 return empty
         # Formatting happens outside the lock so drain-page serialization
         # never stalls the producer thread's writes.
-        records = [self._row_to_record(row) for row in rows]
-        return {"records": records, "device_now": time.time(),
+        records = []
+        for row in rows:
+            *columns, record_boot, record_mono = row
+            record = self._row_to_record(tuple(columns))
+            # The wall stamp is the subclass's ``captured_at``, when it has one.
+            captured_at = record.get("captured_at")
+            age, basis = boot_clock.record_age(
+                record_boot, record_mono,
+                captured_at if isinstance(captured_at, (int, float)) else wall_now,
+                boot, mono_now, wall_now, anchors.get(record_boot))
+            record["age_s"] = age
+            record["clock"] = basis
+            records.append(record)
+        return {"records": records, "device_now": wall_now,
                 "pending": pending}
 
     def ack(self, ids: list) -> int:
@@ -246,12 +317,29 @@ class BoundedSqliteQueue:
         self._db().execute("PRAGMA synchronous=NORMAL")
         self._db().execute("PRAGMA busy_timeout=5000")
         self._create_schema(self._db())
+        self._ensure_clock_schema(self._db())
         self._db().commit()
         self._count, self._bytes = self._db().execute(
             "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0)"
             f" FROM {self.TABLE}"
         ).fetchone()
         self._after_connect()
+
+    def _ensure_clock_schema(self, conn: sqlite3.Connection) -> None:
+        """Add the capture-clock columns and the anchor table.
+
+        Done here rather than in each subclass's CREATE TABLE so a database
+        written before they existed is upgraded in place; its old rows keep
+        NULLs and are aged on the wall clock, flagged.
+        """
+        columns = {row[1] for row in conn.execute(f"PRAGMA table_info({self.TABLE})")}
+        if "boot_id" not in columns:
+            conn.execute(f"ALTER TABLE {self.TABLE} ADD COLUMN boot_id TEXT")
+        if "captured_mono" not in columns:
+            conn.execute(f"ALTER TABLE {self.TABLE} ADD COLUMN captured_mono REAL")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS clock_anchors"
+            " (boot_id TEXT PRIMARY KEY, mono REAL NOT NULL, wall REAL NOT NULL)")
 
     def _db(self) -> sqlite3.Connection:
         # Reopens lazily after a cooldown elapsed (the connection was closed

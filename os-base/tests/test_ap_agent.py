@@ -30,7 +30,8 @@ def ipv4(text):
 
 
 def addr(text, prefix=24, source="DHCPv4"):
-    return {"Family": 2, "Address": ipv4(text), "PrefixLength": prefix, "ConfigSource": source}
+    return {"Family": 2, "Address": ipv4(text), "PrefixLength": prefix, "ConfigSource": source,
+            "ConfigState": "configured"}
 
 
 def lease(mac, address, hostname="camera"):
@@ -142,24 +143,32 @@ class FakeNetworkd:
         self.wpa_holder = wpa_holder
         self.wired_addresses = [addr("192.168.10.20")]
         self.wired_carrier = "carrier"
+        # ``LeaseTimestampUSec`` of the wired port's DHCP lease; None: no lease.
+        self.wired_lease: int | None = 1_000
         self.leases = []
-        self.calls = []
+        self.calls: list[Any] = []
         self.fail_reload = False
         self.fail_reconfigure_link = False
         self.no_ap_address = False
         self.no_dhcp_server = False
         self.undescribable: set[int] = set()
+        # The address networkd gives the AP link: the isolated subnet's, or
+        # on the wired network the port's.
+        self.ap_address = "10.98.76.1"
 
     def describe_link(self, ifindex):
         if ifindex in self.undescribable:
             raise RuntimeError("networkd: DescribeLink failed")
         if ifindex == WIRED[0]:
-            return {"Type": "ether", "CarrierState": self.wired_carrier, "Addresses": self.wired_addresses,
-                    "Routes": [], "DNS": []}
+            link: dict[str, Any] = {"Type": "ether", "CarrierState": self.wired_carrier,
+                                    "Addresses": self.wired_addresses, "Routes": [], "DNS": []}
+            if self.wired_lease is not None:
+                link["DHCPv4Client"] = {"Lease": {"LeaseTimestampUSec": self.wired_lease}}
+            return link
         wpa = self.wpa_holder[0]
         if wpa is not None and wpa.status().get("mode") == "AP" and not self.no_ap_address:
             link = {"Type": "wlan", "WirelessLanInterfaceTypeString": "ap",
-                    "Addresses": [addr("10.98.76.1", 24, "static")]}
+                    "Addresses": [addr(self.ap_address, 24, "static")]}
             if not self.no_dhcp_server:
                 link["DHCPServer"] = {"PoolOffset": 10, "PoolSize": 20, "Leases": self.leases}
             return link
@@ -188,6 +197,21 @@ class Clock:
 
 @pytest.fixture
 def rig(monkeypatch, tmp_path):
+    yield from _rig(monkeypatch, tmp_path)
+
+
+@pytest.fixture
+def wired(monkeypatch, tmp_path):
+    """The access point on the wired network: the radio takes the port's address."""
+    gen = _rig(monkeypatch, tmp_path, wired=True)
+    agent, networkd, holder, clock, path = next(gen)
+    networkd.ap_address = "192.168.10.20"
+    yield agent, networkd, holder, clock, path
+    for _ in gen:
+        pass
+
+
+def _rig(monkeypatch, tmp_path, wired=False):
     holder: list[Any] = [None]
 
     def make_wpa(iface: str) -> Any:
@@ -203,7 +227,7 @@ def rig(monkeypatch, tmp_path):
     clock = Clock()
     agent = ApAgent(lambda: {"wired": WIRED, "wifi": WIFI}, run_dir=str(tmp_path), now=clock,
                     wpa_factory=make_wpa, state_path=str(state_file(tmp_path)),
-                    spawn=lambda fn: fn())
+                    spawn=lambda fn: fn(), wired=wired)
     yield agent, networkd, holder, clock, tmp_path
     agent._teardown()
 
@@ -924,3 +948,210 @@ def test_the_network_file_matches_only_an_access_point_link():
     text = mod._network_file("wlan9", "10.98.76.1/24").decode()
     assert text.startswith("[Match]\nName=wlan9\nWLANInterfaceType=ap\n")
     assert "PoolOffset=10" in text and "PoolSize=20" in text
+
+
+class TestWiredNetwork:
+    def test_the_radio_takes_the_port_s_address_routed_by_proxy_arp(self, wired):
+        agent, networkd, holder, _clock, tmp_path = wired
+        result = agent.start("conecsa-000001", PASS, 36)
+        assert result["success"], result
+        assert result["message"] == "Access point started on the wired network"
+        text = ap_file(tmp_path).read_text()
+        assert text.startswith("[Match]\nName=wlP1p1s0\nWLANInterfaceType=ap\n")
+        assert "[Address]\nAddress=192.168.10.20/24\nAddPrefixRoute=false\n" in text
+        assert "IPv4ProxyARP=yes" in text and "IPForward=ipv4" in text
+        assert "DHCPServer=yes" in text and "PoolOffset=10" in text and "EmitDNS=no" in text
+        assert "10.98.76.1" not in text
+        routes = [line for line in text.splitlines() if line.startswith("Destination=")]
+        assert routes[0] == "Destination=192.168.10.10/32" and routes[-1] == "Destination=192.168.10.30/32"
+        assert len(routes) == 21
+        assert holder[0].networks[holder[0].selected]["mode"] == "2"
+        st = agent.status()
+        assert st["active"] and (st["address"], st["prefix"]) == ("192.168.10.20", 24)
+
+    def test_a_link_local_port_refuses_the_start_before_the_radio(self, wired):
+        agent, networkd, holder, _clock, tmp_path = wired
+        networkd.wired_addresses = [addr("169.254.7.7", 16, "ipv4ll")]
+        result = agent.start("dev", PASS, 36)
+        assert not result["success"] and "link-local" in result["message"]
+        assert holder[0] is None and networkd.calls == [] and not ap_file(tmp_path).exists()
+
+    def test_the_port_s_subnet_is_no_overlap(self, wired):
+        agent, networkd, _holder, _clock, _tmp = wired
+        networkd.wired_addresses = [addr("10.98.76.5", 24, "static")]  # inside the isolated-mode CIDR
+        networkd.ap_address = "10.98.76.5"
+        assert agent.start("dev", PASS, 36)["success"]
+        assert agent.status()["address"] == "10.98.76.5"
+
+    def test_stations_keep_their_leased_addresses(self, wired):
+        agent, networkd, holder, _clock, _tmp = wired
+        assert agent.start("dev", PASS, 36)["success"]
+        holder[0].stations = [STA_MAC]
+        networkd.leases = [lease(STA_MAC, "192.168.10.11", "tablet")]
+        assert agent.status()["stations"] == [{"address": "192.168.10.11", "hostname": "tablet", "signal": -50}]
+
+    def test_a_failed_start_forgets_the_port_s_address(self, wired):
+        agent, networkd, holder, clock, tmp_path = wired
+        holder[0] = FakeWpa(WIFI[1])
+        holder[0].never_ap = True
+        ticking = iter(range(1, 100))
+        agent._now = lambda: clock.t + next(ticking) * 2.0
+        assert not agent.start("dev", PASS, 36)["success"]
+        assert agent._active_cidr is None and not ap_file(tmp_path).exists()
+
+    def test_a_restart_brings_the_wired_access_point_back(self, wired):
+        agent, _networkd, _holder, _clock, tmp_path = wired
+        assert agent.start("dev", PASS, 36)["success"]
+        agent._teardown()
+        assert agent._active_cidr is None
+        agent.reconcile()
+        assert agent.status()["active"] and "AddPrefixRoute=false" in ap_file(tmp_path).read_text()
+
+
+class TestFollowingTheWiredPort:
+    """A wired change under a running access point on the wired network: the
+    address, pool and host routes chosen at start move with the port."""
+
+    def _started(self, wired):
+        agent, networkd, holder, clock, tmp_path = wired
+        assert agent.start("dev", PASS, 36)["success"]
+        networkd.calls.clear()
+        return agent, networkd, clock, tmp_path
+
+    def _move(self, networkd, address, prefix=24):
+        networkd.wired_addresses = [addr(address, prefix, "static")]
+        networkd.ap_address = address
+
+    def test_a_new_static_address_moves_the_address_pool_and_routes(self, wired):
+        agent, networkd, _clock, tmp_path = self._started(wired)
+        self._move(networkd, "10.20.30.40")
+        ok, message = agent.follow_wired("10.20.30.40/24")
+        assert ok and "stations must reconnect" in message
+        text = ap_file(tmp_path).read_text()
+        assert "Address=10.20.30.40/24" in text and "192.168.10." not in text
+        routes = [line for line in text.splitlines() if line.startswith("Destination=")]
+        assert routes[0] == "Destination=10.20.30.10/32" and len(routes) == 21
+        assert networkd.calls == ["reload", ("reconfigure", WIFI[0])]
+        st = agent.status()
+        assert st["active"] and st["address"] == "10.20.30.40" and st["message"] == message
+
+    def test_an_unchanged_address_touches_nothing(self, wired):
+        agent, networkd, _clock, tmp_path = self._started(wired)
+        before = ap_file(tmp_path).read_bytes()
+        assert agent.follow_wired("192.168.10.20/24") == (True, "")
+        assert networkd.calls == [] and ap_file(tmp_path).read_bytes() == before
+
+    def _scripted(self, networkd, states):
+        """Each read of the wired link steps to the next ``(addresses, lease)``."""
+        steps = iter(states)
+        describe = networkd.describe_link
+
+        def stepping(ifindex):
+            if ifindex == WIRED[0]:
+                state = next(steps, None)
+                if state is not None:
+                    networkd.wired_addresses, networkd.wired_lease = state
+            return describe(ifindex)
+
+        return stepping
+
+    def test_a_dhcp_address_is_taken_from_the_lease_the_change_produced(self, wired, monkeypatch):
+        agent, networkd, _clock, tmp_path = self._started(wired)
+        before = agent.wired_lease()
+        assert before == 1_000
+        # The previous lease stays on the port well past three reads, drops,
+        # and only then does the server answer with another network.
+        old = ([addr("192.168.10.20")], 1_000)
+        monkeypatch.setattr(mod.networkd, "describe_link", self._scripted(
+            networkd, [old, old, old, old, old, ([], None), ([addr("172.16.0.9", 16)], 2_000)]))
+        networkd.ap_address = "172.16.0.9"
+        ok, _message = agent.follow_wired(None, before)
+        assert ok and "Address=172.16.0.9/16" in ap_file(tmp_path).read_text()
+
+    def test_a_previous_lease_that_never_changes_is_not_an_answer(self, wired):
+        agent, networkd, clock, tmp_path = self._started(wired)
+        before_file = ap_file(tmp_path).read_bytes()
+        ticking = iter(range(1, 100))
+        agent._now = lambda: clock.t + next(ticking) * 2.0
+        ok, message = agent.follow_wired(None, agent.wired_lease())
+        assert not ok and "DHCP lease" in message
+        assert ap_file(tmp_path).read_bytes() == before_file and networkd.calls == []
+
+    def test_a_renewed_lease_on_the_same_address_touches_nothing(self, wired):
+        agent, networkd, _clock, tmp_path = self._started(wired)
+        before_file = ap_file(tmp_path).read_bytes()
+        before = agent.wired_lease()
+        networkd.wired_lease = 2_000
+        assert agent.follow_wired(None, before) == (True, "")
+        assert networkd.calls == [] and ap_file(tmp_path).read_bytes() == before_file
+
+    def test_a_lease_still_being_applied_is_waited_for(self, wired, monkeypatch):
+        agent, networkd, _clock, tmp_path = self._started(wired)
+        pending = dict(addr("172.16.0.9", 16), ConfigState="configuring")
+        monkeypatch.setattr(mod.networkd, "describe_link", self._scripted(
+            networkd, [([pending], 2_000), ([addr("172.16.0.9", 16)], 2_000)]))
+        networkd.ap_address = "172.16.0.9"
+        ok, _message = agent.follow_wired(None, 1_000)
+        assert ok and "Address=172.16.0.9/16" in ap_file(tmp_path).read_text()
+
+    def test_the_first_lease_after_a_static_address_counts(self, wired):
+        agent, networkd, _clock, tmp_path = self._started(wired)
+        networkd.wired_addresses, networkd.wired_lease = [addr("192.168.10.20", 24, "static")], None
+        assert agent.wired_lease() is None
+        networkd.wired_addresses, networkd.wired_lease = [addr("172.16.0.9", 16)], 500
+        networkd.ap_address = "172.16.0.9"
+        ok, _message = agent.follow_wired(None, None)
+        assert ok and "Address=172.16.0.9/16" in ap_file(tmp_path).read_text()
+
+    def test_a_port_left_without_an_address_fails_and_keeps_the_access_point(self, wired):
+        agent, networkd, clock, tmp_path = self._started(wired)
+        before = ap_file(tmp_path).read_bytes()
+        networkd.wired_addresses = [addr("169.254.7.7", 16, "ipv4ll")]
+        ticking = iter(range(1, 100))
+        agent._now = lambda: clock.t + next(ticking) * 2.0
+        networkd.wired_lease = None
+        ok, message = agent.follow_wired()
+        assert not ok and "link-local" in message
+        assert ap_file(tmp_path).read_bytes() == before and networkd.calls == []
+        assert agent._active_cidr == "192.168.10.20/24"
+
+    def test_a_network_too_small_for_the_pool_is_refused(self, wired):
+        agent, networkd, _clock, tmp_path = self._started(wired)
+        before = ap_file(tmp_path).read_bytes()
+        self._move(networkd, "10.0.0.2", 30)
+        ok, message = agent.follow_wired("10.0.0.2/30")
+        assert not ok and "too small" in message
+        assert ap_file(tmp_path).read_bytes() == before
+
+    def test_an_access_point_that_cannot_move_gets_its_file_back(self, wired):
+        agent, networkd, clock, tmp_path = self._started(wired)
+        before = ap_file(tmp_path).read_bytes()
+        networkd.wired_addresses = [addr("10.20.30.40", 24, "static")]  # the radio never follows
+        ticking = iter(range(1, 100))
+        agent._now = lambda: clock.t + next(ticking) * 2.0
+        ok, message = agent.follow_wired("10.20.30.40/24")
+        assert not ok and "could not move" in message
+        assert ap_file(tmp_path).read_bytes() == before
+        assert agent._active_cidr == "192.168.10.20/24"
+        assert networkd.calls == ["reload", ("reconfigure", WIFI[0])] * 2
+
+    def test_nothing_to_follow_while_the_access_point_is_off(self, wired):
+        agent, networkd, _holder, _clock, tmp_path = wired
+        self._move(networkd, "10.20.30.40")
+        assert agent.follow_wired("10.20.30.40/24") == (True, "")
+        assert not ap_file(tmp_path).exists() and networkd.calls == []
+
+    def test_the_isolated_access_point_ignores_the_wired_port(self, rig):
+        agent, networkd, _holder, _clock, tmp_path = rig
+        assert agent.start("dev", PASS, 36)["success"]
+        before = ap_file(tmp_path).read_bytes()
+        assert agent.port_lines() == [] and agent.follow_wired() == (True, "")
+        assert ap_file(tmp_path).read_bytes() == before
+
+    def test_a_start_on_a_network_too_small_for_the_pool_is_refused(self, wired):
+        agent, networkd, holder, _clock, tmp_path = wired
+        networkd.wired_addresses = [addr("10.0.0.2", 30, "static")]
+        result = agent.start("dev", PASS, 36)
+        assert not result["success"] and "too small" in result["message"]
+        assert holder[0] is None and not ap_file(tmp_path).exists()
+

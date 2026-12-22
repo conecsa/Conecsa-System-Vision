@@ -14,6 +14,7 @@ use crate::i18n::*;
 use crate::models::Task;
 
 use super::actions::{
+    self,
     clear_labels, queue_labels, redo_labels, step_image, undo_labels,
 };
 use super::label_queue::{LabelOp, LabelWrite};
@@ -60,8 +61,8 @@ async fn ensure_class(
     }
     match api::add_training_class(ds, name).await {
         Ok(r) => {
-            *class_list = r.classes;
-            let _ = st.classes.list.try_set(class_list.clone());
+            actions::sync_classes(st, r);
+            *class_list = st.classes.list.try_get_untracked().unwrap_or_default();
             Ok(ClassSlot::Created(
                 logic::resolve_class(class_list, name)
                     .unwrap_or(class_list.len().saturating_sub(1)),
@@ -308,6 +309,7 @@ pub(super) fn accept(st: EditorState, i18n: I18n) -> Callback<()> {
         let prompt = ai.sam_text.get_untracked().trim().to_string();
         let active = st.classes.active.get_untracked();
         let locale = i18n.get_locale_untracked();
+        let epoch = st.label_queue.epoch();
         spawn_local(async move {
             let ds = st.dataset_id.get_value();
             let mut class_list = st.classes.list.try_get_untracked().unwrap_or_default();
@@ -357,7 +359,8 @@ pub(super) fn accept(st: EditorState, i18n: I18n) -> Callback<()> {
             // Another image was opened while a class was created (or this
             // one's labels are not in yet): the editor does not hold this
             // image's labels, and the switch dropped these suggestions.
-            if !st.images.holds_labels_of(&image_id) {
+            // Or a class removal came in: the ids tagged so far may name others.
+            if !st.images.holds_labels_of(&image_id) || st.label_queue.epoch() != epoch {
                 return;
             }
             if st.task == Task::Segment {

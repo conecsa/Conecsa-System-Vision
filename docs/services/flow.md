@@ -12,7 +12,7 @@ so any Node-RED can drive devices through a hub. It includes 9 nodes in the
 |---|---|
 | **`camera-trigger`** (`conecsa-camera-trigger`) | Controls the processing trigger (`enable`, `disable`, `toggle`) with a visual state indicator |
 | **`stats`** (`conecsa-stats`) | Subscribes to the `/api/v1/stats/stream` SSE endpoint; emits `{ detections, fps, inference_time, frames_with_detections }`. In `on-change` mode emits only when `detections` changes — fps and inference_time noise is ignored. In `interval` mode throttles the freshest snapshot to once every N seconds. Auto-reconnects on disconnect |
-| **`detection`** (`conecsa-detection`) | Per-class breakdown of active detections; `on-change` or interval mode; supports the processed frame in base64 |
+| **`detection`** (`conecsa-detection`) | Per-class breakdown of active detections; `on-change` or interval mode; supports the processed frame in base64. *Emit on trigger* (opt-in) sends the inference the device correlated with each enabling of the camera trigger or rising edge of the GPIO trigger input, even if unchanged or empty — exactly one message per trigger, tagged with `trigger_id`, read from the snapshot's `trigger_results` |
 | **`threshold`** (`conecsa-threshold`) | Sets the confidence threshold or the overlay (NMS IoU) threshold (0–1); syncs with the backend at startup, every 5s and over the event stream |
 | **`detection-models`** (`conecsa-detection-models`) | Lists available models or selects the active model by name. Subscribes to `/api/v1/events/stream` and refreshes when models or classes change |
 | **`start-stop`** (`conecsa-start-stop`) | Starts/stops/toggles the detection engine. Subscribes to `/api/v1/events/stream` so the badge reflects `is_running` in real time regardless of which client triggered the change, and emits `{ payload: { is_running } }` on every state transition |
@@ -22,8 +22,13 @@ so any Node-RED can drive devices through a hub. It includes 9 nodes in the
 | **`conecsa-hub`** (configuration) | Connection to a hub's [Developer API](hub-vision.md#developer-api): host, port, API key, CA certificate, verify |
 
 Four nodes hold an `/api/v1/events/stream` subscription: `threshold`,
-`detection-models`, `start-stop` and `gpio`; `stats` uses
-`/api/v1/stats/stream`.
+`detection-models`, `start-stop` and `gpio` (plus `detection` when *Emit on
+trigger* is set); `stats` uses `/api/v1/stats/stream`. The subscriptions are
+shared (`subscribeShared` in `lib/http-client.js`): the runtime keeps one
+connection per device and stream path, opened by the first node and closed
+with the last, whatever the number of nodes — each open stream pins one of the
+gateway's task threads (see the [api-gateway](api-gateway.md) thread budget).
+A node that joins an open stream is handed the snapshot it opened with.
 
 Type ids carry the `conecsa-` prefix so they cannot collide with
 other palettes; the palette labels stay short. Each node ships an in-editor

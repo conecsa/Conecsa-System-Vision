@@ -81,12 +81,26 @@ fn a_second_finger_during_a_one_finger_pan_starts_a_pinch() {
 
 #[test]
 fn releasing_the_panning_pointer_ends_the_pan_and_a_leftover_finger_is_suppressed() {
-    assert_eq!(after_release(ViewGesture::Pan { id: 1 }, 1, 0), None);
-    assert_eq!(after_release(ViewGesture::Pan { id: 1 }, 2, 1), Some(ViewGesture::Pan { id: 1 }));
-    assert_eq!(after_release(ViewGesture::Pinch, 1, 1), Some(ViewGesture::Suppress));
-    assert_eq!(after_release(ViewGesture::Pinch, 1, 0), None);
-    assert_eq!(after_release(ViewGesture::Suppress, 2, 1), Some(ViewGesture::Suppress));
-    assert_eq!(after_release(ViewGesture::Suppress, 2, 0), None);
+    assert_eq!(after_release(ViewGesture::Pan { id: 1 }, 1, true, 0), None);
+    assert_eq!(after_release(ViewGesture::Pan { id: 1 }, 2, true, 1), Some(ViewGesture::Pan { id: 1 }));
+    assert_eq!(after_release(ViewGesture::Pinch, 1, true, 1), Some(ViewGesture::Suppress));
+    assert_eq!(after_release(ViewGesture::Pinch, 1, true, 0), None);
+    assert_eq!(after_release(ViewGesture::Suppress, 2, true, 1), Some(ViewGesture::Suppress));
+    assert_eq!(after_release(ViewGesture::Suppress, 2, true, 0), None);
+}
+
+#[test]
+fn releasing_a_pointer_that_is_not_tracked_changes_nothing() {
+    let mut down = vec![finger(1, (0.0, 0.0)), finger(2, (10.0, 0.0))];
+    track(&mut down, finger(3, (20.0, 0.0)));
+    assert_eq!(down.len(), 2, "the third finger is not kept");
+    // It lifts: the pinch goes on, and still follows the original pair.
+    assert_eq!(after_release(ViewGesture::Pinch, 3, false, 2), Some(ViewGesture::Pinch));
+    assert!(pinch_pairs(&down, 2, (30.0, 0.0)).is_some());
+    // A release reported again after its cancel.
+    assert_eq!(after_release(ViewGesture::Suppress, 1, false, 1), Some(ViewGesture::Suppress));
+    let pan = ViewGesture::Pan { id: 1 };
+    assert_eq!(after_release(pan, 3, false, 1), Some(pan));
 }
 
 #[test]

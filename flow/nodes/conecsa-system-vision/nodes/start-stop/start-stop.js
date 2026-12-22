@@ -11,7 +11,7 @@
  */
 module.exports = function (RED) {
   "use strict";
-  const { request, subscribeSSE } = require("../../lib/http-client");
+  const { request, subscribeShared } = require("../../lib/http-client");
   const { initNode } = require("../../lib/node-base");
 
   function StartStopNode(config) {
@@ -61,7 +61,7 @@ module.exports = function (RED) {
     // whether the change was triggered by this node, the device UI, another flow,
     // or curl. State changes arrive as `detection_state_changed` events; the
     // stream also carries invalidation/stats traffic which we ignore here.
-    const stream = subscribeSSE(node.target, "/api/v1/events/stream", {
+    const stream = subscribeShared(node.target, "/api/v1/events/stream", {
       onEvent: (body) => {
         if (!body || body.type === "stats") return;
         if (body.type === "state_snapshot") {

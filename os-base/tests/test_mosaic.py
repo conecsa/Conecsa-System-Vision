@@ -6,7 +6,10 @@
 import mmap
 import os
 import struct
+import threading
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
@@ -252,3 +255,38 @@ class TestCameraFrameSource:
             raise ValueError("bad payload")
         source = mosaic.CameraFrameSource(base_name, _FakeMain(), broken, cell=(4, 2))
         assert source.ip_camera_count() == 0
+
+    def test_concurrent_viewers_share_one_encode(self, base_name, monkeypatch):
+        main = _FakeMain()
+        main.frames = [(np.zeros((8, 8, 3), np.uint8), 7)]
+        source = mosaic.CameraFrameSource(base_name, main, lambda b: 0, cell=(4, 2))
+        encodes = []
+        real = mosaic.cv2.imencode
+
+        def slow_encode(*args):
+            encodes.append(1)
+            time.sleep(0.05)
+            return real(*args)
+
+        monkeypatch.setattr(mosaic.cv2, "imencode", slow_encode)
+        viewers = 6
+        barrier = threading.Barrier(viewers)
+
+        def view(_):
+            barrier.wait(5)
+            return source.get_latest(0)
+
+        with ThreadPoolExecutor(viewers) as pool:
+            got = list(pool.map(view, range(viewers)))
+        assert len(encodes) == 1
+        assert got[0] is not None and all(g == got[0] for g in got)
+
+    def test_a_late_viewer_never_replaces_a_newer_jpeg(self, base_name, monkeypatch):
+        main = _FakeMain()
+        source = mosaic.CameraFrameSource(base_name, main, lambda b: 0, cell=(4, 2))
+        frame = np.zeros((8, 8, 3), np.uint8)
+        source._jpeg = (b"newer", 9)
+        # This viewer picked frame 8 up before frame 9 was encoded.
+        monkeypatch.setattr(source, "get_latest_frame", lambda last: (frame, 8))
+        assert source.get_latest(0) == (b"newer", 9)
+        assert source._jpeg == (b"newer", 9)

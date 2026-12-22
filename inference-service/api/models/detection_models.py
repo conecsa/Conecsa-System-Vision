@@ -87,6 +87,10 @@ class DetectionResult:
     # IP camera mosaic layout ([{id, name, rect}], rect a conecsa_shm.mosaic.Rect
     # cell in frame pixels); None for a single camera.
     cameras: Optional[List[dict]] = None
+    # Monotonic per finished frame (``result_seq`` in the snapshot): lets a
+    # poller tell a fresh inference from the frozen result the trigger gate
+    # re-serves, which look identical otherwise. 0 means "not stamped".
+    seq: int = 0
 
 
 @dataclass

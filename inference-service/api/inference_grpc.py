@@ -261,8 +261,9 @@ class DetectionControlServicer(pb_grpc.DetectionControlServicer):
 
     def EnableTrigger(self, request, context):
         """RPC: enable frame processing (trigger gate on)."""
-        self._det.enable_trigger()
-        return pb.Result(success=True, message="Trigger enabled")
+        trigger_id = self._det.enable_trigger()
+        return pb.TriggerResult(success=True, message="Trigger enabled",
+                                trigger_id=int(trigger_id or 0))
 
     def DisableTrigger(self, request, context):
         """RPC: freeze the last processed frame (trigger gate off)."""
@@ -295,11 +296,14 @@ class DetectionControlServicer(pb_grpc.DetectionControlServicer):
         # detection node (and any local script) polls the same snapshot, and
         # treating those as hub contact would keep the buffer disarmed forever.
         if request.hub_pull:
-            self._app.detection_buffer.note_snapshot_pull()
+            self._app.detection_buffer.note_snapshot_pull(
+                clock_synced=bool(request.clock_synced))
         # Thin: DetectionService owns the snapshot logic; carry it as a JSON
         # blob the gateway relays verbatim (mirrors config/camera/system).
+        after = request.after_trigger_id if request.HasField("after_trigger_id") else None
         snap = self._det.detections_snapshot(
-            bool(request.include_frame), bool(request.include_raw_frame)
+            bool(request.include_frame), bool(request.include_raw_frame),
+            after_trigger_id=after,
         )
         return pb.SnapshotResponse(json=json.dumps(snap))
 

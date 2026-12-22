@@ -318,6 +318,10 @@ class CameraFrameSource:
         self._frame: Optional[Union[np.ndarray, bytes]] = None
         self._composed_at = 0.0
         self._dirty = False
+        # Encoding has its own lock: a capture reading the frame never waits
+        # for a JPEG. The cached pair is replaced as a whole, only by a newer
+        # one, so it may be read without it.
+        self._encode_lock = threading.Lock()
         self._jpeg: Optional[Tuple[bytes, int]] = None
 
     def ip_camera_count(self) -> int:
@@ -371,14 +375,17 @@ class CameraFrameSource:
         frame, seq = got
         if not isinstance(frame, np.ndarray):
             return frame, seq
-        # Every MJPEG client asks for the same frame: encode it once.
-        with self._lock:
-            if self._jpeg is not None and self._jpeg[1] == seq:
-                return self._jpeg
-        ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
-        if not ok:
-            return None
-        encoded = (buf.tobytes(), seq)
-        with self._lock:
-            self._jpeg = encoded
-        return encoded
+        # Every MJPEG client asks for the same frame: encode it once. The ones
+        # that wait here get what the first one made, or a newer frame.
+        cached = self._jpeg
+        if cached is not None and cached[1] >= seq:
+            return cached
+        with self._encode_lock:
+            cached = self._jpeg
+            if cached is not None and cached[1] >= seq:
+                return cached
+            ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+            if not ok:
+                return None
+            self._jpeg = (buf.tobytes(), seq)
+            return self._jpeg

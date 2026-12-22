@@ -76,7 +76,7 @@ control plane.
   on its own and giving every dataset class a folder in both splits, even an
   empty one, so the class indices are identical across splits and federated
   shards; unlabeled images are left out. Training needs at least 2 classes
-  with 2 or more labeled images each, starts from `TRAIN_BASE_WEIGHTS_CLS`
+  with 2 or more different labeled images each, starts from `TRAIN_BASE_WEIGHTS_CLS`
   (YOLO26s-cls) at `TRAIN_IMG_SIZE_CLS` (224), and the resulting `best.pt` is
   uploaded with `task: classify` at that size.
 - **Segmentation datasets** — label objects with polygon rings. Every ring
@@ -95,6 +95,18 @@ control plane.
   1–50 times to quickly reach the training minimum (`TRAIN_MIN_IMAGES`, 20).
   Replicas are flagged in `meta.json` (`replica_image_ids`) so the gallery can
   mark them; an unlabeled source or an already-replicated image is rejected.
+  Copies only oversample the training side: the split is over photos (JPEGs
+  compared by content, so copies whose flag was lost count too), a photo and
+  all its copies stay on one side, and validation uses each photo once.
+  Replicas therefore count towards the minimum, but a job also needs at least
+  2 different labeled images (a classifier: 2 in each of 2 classes).
+- **Class removal** — removing a class drops its labels and moves the ids
+  after it down by one, in one step that survives a power cut. The dataset
+  keeps the list of removals, whose length is its *class revision*
+  (`ClassList.removed`). A label save says at which revision its ids were
+  taken, and one from before a removal is moved to the current numbering, so
+  a client whose answer was lost, or a second one, never labels the wrong
+  class.
 - **Pre-labeled ingest** (`AddDatasetImage`) — accepts an externally captured
   image plus pre-labels carried by **class name** with normalized corner
   coordinates on the uploaded image. The JPEG is stored in the dataset's
@@ -102,8 +114,9 @@ control plane.
   coordinates mapped into letterbox space (with the same rounding as the
   letterbox itself), or kept at its own resolution with the corners converted
   to center/size form. Class names are resolved
-  against `classes.json` — missing names are
-  appended — so the image arrives already labeled. A segmentation dataset
+  against `classes.json`, leaving out the
+  optional display color (`Cap` is the class stored as `Cap #12abef`) —
+  missing names are appended — so the image arrives already labeled. A segmentation dataset
   takes rings by class name (`polygons`, mapped into the stored geometry
   point by point) and a classification dataset the image's class by name
   (`image_class`) instead of boxes. This is
@@ -180,9 +193,13 @@ without any device-to-device traffic: it ferries opaque `.pt` blobs over its
 per-device mTLS channel. The service-side building blocks:
 
 - **Shard export** — `ExportDatasetShard` exports one deterministic IID shard
-  of a dataset (shuffle by a shared seed + round-robin assignment): the N
-  shards of one seed are disjoint, cover the full dataset and differ in size
-  by at most one image. `data.yaml` (a classification dataset: `classes.txt`)
+  of a dataset. Photos are dealt with all their copies so that every shard
+  passes the training gate on its own (`TRAIN_MIN_IMAGES` images, 2 different
+  labeled ones, or 2 classes with 2 different images each for a
+  classification dataset); the export is refused with the reason when no such
+  split is found. The N shards of one seed are disjoint in content, cover the
+  full dataset and are as even in images as whole photos allow.
+  `CheckDatasetShards` answers beforehand whether a number of shards works. `data.yaml` (a classification dataset: `classes.txt`)
   always carries the full class list so per-shard checkpoints stay
   averageable.
 - **Weights stash** — opaque checkpoints under `{DATA_DIR}/weights/{id}.pt`

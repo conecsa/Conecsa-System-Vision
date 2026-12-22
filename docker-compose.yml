@@ -16,7 +16,8 @@ services:
     environment:
       - HARDWARE_AGENT_LISTEN=0.0.0.0:50051
       # Remote camera access point subnet; change it when the wired network
-      # overlaps it (see docs/configuration.md).
+      # overlaps it, or set AP_WIRED=1 to put the access point on the wired
+      # network itself (see docs/configuration.md).
       - AP_ADDRESS_CIDR=10.98.76.1/24
     volumes:
       - models-data:/data/models
@@ -314,7 +315,7 @@ services:
       - GATEWAY_PORT=5000
       # Device software version, surfaced on /api/v1/status + /api/v1/health for
       # the conecsa-hub-vision hub to display.
-      - DEVICE_VERSION=2026.7-LTS
+      - DEVICE_VERSION=2026.8-LTS
       # Thread-per-connection: above the worst-case concurrent MJPEG + SSE
       # streams (per web tab: processed video + unified SSE; plus Node-RED).
       - WAITRESS_THREADS=32
@@ -571,6 +572,12 @@ services:
 networks:
   conecsa-network:
     driver: bridge
+    # Pinned so the bridge never lands on a range the Wi-Fi access point
+    # (AP_ADDRESS_CIDR) or a site network may use; containers on the
+    # bridge could not reach stations on an overlapping access point.
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
 
 volumes:
   models-data:

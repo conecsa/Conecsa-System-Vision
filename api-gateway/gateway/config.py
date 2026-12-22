@@ -55,6 +55,9 @@ class Settings:
     # HTTP server.
     PORT = int(os.environ.get("GATEWAY_PORT", "5000"))
     WAITRESS_THREADS = int(os.environ.get("WAITRESS_THREADS", "32"))
+    # Task threads no SSE/MJPEG stream may take: short requests (status,
+    # snapshot, configuration) always find one. See gateway/stream_slots.py.
+    STREAM_RESERVED_THREADS = int(os.environ.get("STREAM_RESERVED_THREADS", "8"))
 
     # A single labeled-image upload (one JPEG relayed to the training service
     # in one gRPC message). Far below the global 600 MB body limit — a JPEG

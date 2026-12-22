@@ -19,6 +19,7 @@ import pytest
 from api.services.consumer_service import CapturedFrame
 from api.services.detection_service import DetectionService, StaleGeneration
 from api.services.processing_pipeline import ProcessingPipelineService
+from api.services.stats_service import StatsService
 
 _FRAME = np.zeros((8, 8, 3), dtype=np.uint8)
 
@@ -224,6 +225,98 @@ class TestDrain:
         assert rig.detection.infer_started.wait(3.0)
         assert rig.pipeline.drain(0.2) is False
         assert rig.pipeline.inflight == 1
+
+
+class TestEncodeAcrossRuns:
+    """``drain`` does not wait for the encoder, so its item can outlive the run."""
+
+    @pytest.fixture
+    def encoder(self, rig, monkeypatch):
+        """The first encode parks until released; later ones return at once."""
+        started, release = threading.Event(), threading.Event()
+        encoded = []
+
+        def encode(_frame):
+            encoded.append(1)
+            if len(encoded) == 1:
+                started.set()
+                release.wait(5.0)
+                return b"old run"
+            return b"new run"
+
+        monkeypatch.setattr(rig.pipeline._codec, "encode_frame", encode)
+        rig.timings = []
+        rig.pipeline._stats.record_timings = lambda **kw: rig.timings.append(kw)
+        rig.detection.release.set()
+        rig.consumer.push(1)
+        assert started.wait(3.0)
+        rig.timings.clear()
+        yield release
+        release.set()
+
+    @staticmethod
+    def _encode_done(rig, before):
+        return _wait_until(
+            lambda: rig.pipeline._last_progress["encode"] > before)
+
+    def test_an_encode_left_from_the_old_run_reaches_neither_video_nor_stats(
+            self, rig, encoder):
+        assert rig.pipeline.drain(1.0), "the encode stage is not waited for"
+        rig.pipeline.resume()
+        before = rig.pipeline._last_progress["encode"]
+        encoder.set()
+        assert self._encode_done(rig, before)
+        assert rig.ring.published == []
+        assert rig.pipeline._frozen is None
+        assert rig.timings == []
+
+        rig.consumer.push(2)
+        assert _wait_until(lambda: rig.ring.published == [b"new run"])
+        assert _wait_until(lambda: any("encode_ms" in t for t in rig.timings))
+
+    def test_the_last_frame_of_a_stopping_run_is_still_shown(self, rig, encoder):
+        assert rig.pipeline.drain(1.0)
+        encoder.set()
+        assert _wait_until(lambda: rig.ring.published == [b"old run"])
+        assert rig.timings == []
+
+    def test_a_timing_write_caught_by_a_stop_and_resume_is_dropped(
+            self, rig, monkeypatch):
+        # Regression: the run was checked before the write, and a whole stop
+        # and resume fits in between.
+        stats = StatsService()
+        started, release, written = (threading.Event() for _ in range(3))
+        record = stats.record_timings
+
+        def parked(**kw):
+            if "encode_ms" in kw and not started.is_set():
+                started.set()
+                release.wait(5.0)
+                record(**kw)
+                written.set()
+            else:
+                record(**kw)
+
+        monkeypatch.setattr(stats, "record_timings", parked)
+        rig.pipeline._stats = stats
+        rig.detection.release.set()
+        rig.consumer.push(1)
+        assert started.wait(3.0)
+        assert rig.pipeline.drain(1.0)
+        rig.pipeline.resume()
+        release.set()
+        assert written.wait(3.0)
+        assert stats._encode.summary() == stats._age.summary() == (0.0, 0.0, 0.0)
+
+        rig.consumer.push(2)
+        assert _wait_until(lambda: stats._age.summary()[1] > 0.0), "the new run counts"
+
+    def test_an_fps_tick_of_an_ended_run_is_not_recorded(self, rig):
+        run = rig.pipeline._run
+        assert rig.pipeline.drain(1.0)
+        rig.pipeline.resume()
+        assert rig.pipeline._tick_fps(run) == 0.0
+        assert rig.pipeline._frame_times == []
 
 
 class TestStaleGeneration:

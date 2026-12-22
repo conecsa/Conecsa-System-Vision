@@ -79,3 +79,6 @@ manual/dist/
 manual/*/dist/
 manual/*/styles.css
 manual/sim-flow/out/
+
+# Local code index of the aildb tool
+.aildb*

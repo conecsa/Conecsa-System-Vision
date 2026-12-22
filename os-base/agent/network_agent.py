@@ -56,6 +56,12 @@ class NetworkAgent:
         # between the check and the change.
         self._ap = ap
 
+    def _ap_on_wired(self):
+        """The access-point agent when it stands on the wired network
+        (``AP_WIRED``), else ``None``: the wired port's file and the access
+        point then change together."""
+        return self._ap if getattr(self._ap, "wired", False) else None
+
     def _refuse_while_ap(self) -> None:
         if self._ap is not None and self._ap.active:
             raise AccessPointActive()
@@ -173,10 +179,23 @@ class NetworkAgent:
         neither be malformed nor smuggle an extra networkd directive), the
         file is replaced atomically, and if networkd refuses to reload or to
         reconfigure the link the previous file is put back and applied again.
+
+        With the access point on the wired network (``AP_WIRED``) a wired
+        change is one operation with it: the port's file keeps the proxy-ARP
+        and forwarding lines, and a running access point — which carries the
+        port's address, a DHCP pool and host routes inside its subnet — is
+        moved to the new address. If the port gets no usable address or the
+        access point cannot follow, the previous file is restored.
         """
         if method not in ("auto", "static"):
             return {"success": False, "message": f"Invalid method: {method}"}
         kind = "wifi" if str(interface).lower() in ("wifi", "1") else "wired"
+        wired_ap = self._ap_on_wired() if kind == "wired" else None
+        if wired_ap is not None:
+            # Held across both halves: an access point start or stop must not
+            # read the port's address while it is changing.
+            with wired_ap.radio:
+                return self._set_ip_config(kind, method, address, prefix, gateway, dns)
         with self._hold_radio(kind == "wifi"):
             return self._set_ip_config(kind, method, address, prefix, gateway, dns)
 
@@ -196,10 +215,14 @@ class NetworkAgent:
             if error:
                 return {"success": False, "message": error}
 
+        wired_ap = self._ap_on_wired() if kind == "wired" else None
+        extra = wired_ap.port_lines() if wired_ap is not None else []
+        # Read before the change: the lease it produces must not be this one.
+        lease_before = wired_ap.wired_lease() if wired_ap is not None else None
         path = self._managed_path(name)
         previous = self._read_managed_file(path)
         try:
-            self._write_network_file(name, method, address, prefix, gateway, dns)
+            self._write_network_file(name, method, address, prefix, gateway, dns, extra)
             networkd.reload()
             networkd.reconfigure_link(ifindex)
         except Exception as exc:  # noqa: BLE001
@@ -207,7 +230,20 @@ class NetworkAgent:
             self._restore_managed_file(path, previous, ifindex)
             return {"success": False,
                     "message": f"{exc}; the previous network configuration was restored"}
-        return {"success": True, "message": "Network configuration applied successfully"}
+        message = "Network configuration applied successfully"
+        if wired_ap is not None:
+            expected = (f"{ipaddress.IPv4Address(address)}/{int(prefix)}"
+                        if method == "static" else None)
+            moved, detail = wired_ap.follow_wired(expected, lease_before)
+            if not moved:
+                logger.error("the access point could not follow the wired change: %s; "
+                             "restoring the previous file", detail)
+                self._restore_managed_file(path, previous, ifindex)
+                return {"success": False,
+                        "message": f"{detail}; the previous network configuration was restored"}
+            if detail:
+                message = f"{message}. {detail}"
+        return {"success": True, "message": message}
 
     @staticmethod
     def _validate_static(address: str, prefix: int, gateway: str,
@@ -284,8 +320,13 @@ class NetworkAgent:
             return False
 
     def _write_network_file(self, iface: str, method: str, address: str,
-                           prefix: int, gateway: str, dns: list[str]) -> None:
-        """Render and write the managed systemd-networkd `.network` file."""
+                           prefix: int, gateway: str, dns: list[str],
+                           extra: list[str] | None = None) -> None:
+        """Render and write the managed systemd-networkd `.network` file.
+
+        ``extra``: fixed ``[Network]`` lines the port needs whatever its
+        address (the access point's proxy ARP and forwarding, never caller
+        input)."""
         lines = ["[Match]", f"Name={iface}", "", "[Network]"]
         if method == "static":
             lines.append("DHCP=no")
@@ -298,6 +339,7 @@ class NetworkAgent:
         else:
             lines.append("DHCP=yes")
             lines.append("LinkLocalAddressing=ipv4")
+        lines.extend(extra or [])
         content = "\n".join(lines) + "\n"
         # Atomic replace: networkd never sees a truncated or half-written file,
         # and a power cut cannot leave one behind. Readable by networkd (0644),

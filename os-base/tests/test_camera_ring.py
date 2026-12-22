@@ -26,6 +26,9 @@ from conecsa_shm.camera_ring import (
     HEADER_SIZE,
     OFF_ACTIVE_SLOT,
     OFF_CHANNELS,
+    OFF_CONFIG_PAYLOAD,
+    OFF_CONFIG_SIZE,
+    OFF_CONFIG_WRITE_SEQ,
     OFF_FORMAT_FLAG,
     OFF_FRAME_SIZE,
     OFF_FRAME_WRITE_SEQ,
@@ -312,3 +315,70 @@ class TestConfigChannel:
         finally:
             reader.close()
             writer.close()
+
+
+@pytest.mark.parametrize("size, mapping_fails", [(0, False), (HEADER_SIZE, False),
+                                                 (HEADER_SIZE, True)])
+def test_a_failed_open_leaks_no_descriptor(monkeypatch, size, mapping_fails):
+    name = f"conecsa-test-cam-{uuid.uuid4().hex[:8]}"
+    with open(f"/dev/shm/{name}", "wb") as f:
+        f.write(b"\0" * size)
+    try:
+        if mapping_fails:
+            def fail(*_a, **_k):
+                raise OSError("cannot map")
+
+            monkeypatch.setattr(camera_ring.mmap, "mmap", fail)
+        reader = CameraRingReader(name)
+        before = len(os.listdir("/proc/self/fd"))
+        for _ in range(20):
+            reader.open()
+        assert len(os.listdir("/proc/self/fd")) <= before
+        assert not reader.is_mapped
+    finally:
+        os.unlink(f"/dev/shm/{name}")
+
+
+class TestConfigPublication:
+    """The config region is a seqlock the producer reads (header version 4)."""
+
+    @pytest.fixture
+    def config(self, ring):
+        writer, _ = ring
+        reader = CameraRingReader(os.path.basename(writer.path), writable=True)
+        yield writer.mm, reader
+        reader.close()
+
+    @staticmethod
+    def _seq(mm):
+        return struct.unpack_from("<I", mm, OFF_CONFIG_WRITE_SEQ)[0]
+
+    def test_the_counter_is_odd_until_payload_and_size_are_in_place(self, config, monkeypatch):
+        mm, reader = config
+        assert reader.write_config_bytes(b"first") is True
+        assert self._seq(mm) == 2
+        states = []
+
+        class Spy:
+            """Records the counter whenever the header is written."""
+
+            def __getattr__(self, name):
+                return getattr(struct, name)
+
+            def pack_into(self, fmt, buf, offset, value):
+                states.append((offset, struct.unpack_from("<I", mm, OFF_CONFIG_WRITE_SEQ)[0]))
+                struct.pack_into(fmt, buf, offset, value)
+
+        monkeypatch.setattr(camera_ring, "struct", Spy())
+        assert reader.write_config_bytes(b"second") is True
+        assert states == [(OFF_CONFIG_WRITE_SEQ, 2), (OFF_CONFIG_SIZE, 3),
+                          (OFF_CONFIG_WRITE_SEQ, 3)]
+        assert self._seq(mm) == 4
+        assert mm[OFF_CONFIG_PAYLOAD:OFF_CONFIG_PAYLOAD + 6] == b"second"
+
+    @pytest.mark.parametrize("left_at, after", [(7, 8), (0xFFFFFFFF, 0), (0xFFFFFFFE, 0)])
+    def test_an_open_window_and_a_wrap_end_even(self, config, left_at, after):
+        mm, reader = config
+        struct.pack_into("<I", mm, OFF_CONFIG_WRITE_SEQ, left_at)
+        assert reader.write_config_bytes(b"cfg") is True
+        assert self._seq(mm) == after

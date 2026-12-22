@@ -60,6 +60,11 @@ logger = logging.getLogger(__name__)
 
 _TERMINAL = {"done", "failed", "canceled"}
 
+
+class _Canceled(Exception):
+    """The operator canceled the job; unwinds ``_run`` to its ``canceled`` end."""
+
+
 # Per-epoch history keeps only what the training screen charts: the losses
 # (train/* and val/*) and the headline quality metric of each task.
 _HISTORY_PREFIXES = ("train/", "val/", "metrics/mAP50-95", "metrics/accuracy_top1")
@@ -132,6 +137,9 @@ class TrainingService:
         self._job_dataset: Optional[DatasetService] = None
         self._process: Optional[subprocess.Popen] = None
         self._cancel_requested = False
+        # The job's end is decided and a cancel comes too late, although its
+        # status is still an active one (see _settle_outcome).
+        self._outcome_settled = False
         # Graceful early-stop (keep best.pt), distinct from a hard cancel.
         self._early_stop_requested = False
         # Monotonic timestamp of the trainer's last stdout/stderr line,
@@ -246,6 +254,7 @@ class TrainingService:
                 task=task,
             )
             self._cancel_requested = False
+            self._outcome_settled = False
             self._early_stop_requested = False
             self._job_dataset = dataset
 
@@ -274,9 +283,14 @@ class TrainingService:
         return self.get_job()
 
     def cancel(self) -> bool:
-        """Cancel."""
+        """Cancel the running job; true means it will end ``canceled``.
+
+        Refused once the job's outcome is settled (``_settle_outcome``): its
+        status stays active while the result is stored and the resources are
+        freed, but the result is kept by then.
+        """
         with self._lock:
-            if self._job.status not in ("preparing", "training"):
+            if self._job.status not in ("preparing", "training") or self._outcome_settled:
                 return False
             self._cancel_requested = True
             proc = self._process
@@ -298,6 +312,7 @@ class TrainingService:
             if self._job.status != "training":
                 return False
             self._early_stop_requested = True
+            job_id = self._job.job_id
             proc = self._process
         if proc is None or proc.poll() is not None:
             return False
@@ -307,17 +322,40 @@ class TrainingService:
         except (ProcessLookupError, PermissionError) as exc:
             logger.warning("Finish-early signal failed: %s", exc)
             return False
-        self._set(message="Finishing early — finalizing model…")
+        self._set(job_id=job_id, message="Finishing early — finalizing model…")
         return True
 
     # ── internals ─────────────────────────────────────────────────────────────
 
-    def _set(self, **fields) -> None:
-        """Set."""
+    def _set(self, job_id: str = "", **fields) -> None:
+        """Update the job and publish it; with ``job_id``, only while that job
+        is still the current one (a late writer must not touch its successor)."""
         with self._lock:
+            if job_id and job_id != self._job.job_id:
+                return
             for k, v in fields.items():
                 setattr(self._job, k, v)
         self._publish()
+
+    def _check_canceled(self) -> None:
+        """Stop a canceled job before its next stage.
+
+        Until the trainer runs there is no process for ``cancel`` to signal:
+        the request is only this flag, so every stage has to look at it.
+        """
+        if self._cancel_requested:
+            raise _Canceled
+
+    def _settle_outcome(self) -> bool:
+        """Decide between a cancel and the job's own end; true when canceled.
+
+        Under ``cancel``'s lock, so a request is either seen here or refused:
+        none is accepted for a job that then ends ``done`` or ``failed``.
+        """
+        with self._lock:
+            if not self._cancel_requested:
+                self._outcome_settled = True
+            return self._cancel_requested
 
     def _publish(self) -> None:
         """Publish."""
@@ -344,105 +382,29 @@ class TrainingService:
 
     def _run(self, job_id: str, epochs: int, batch: int, patience: int,
              weights_path: str, base_model: str = "") -> None:
-        """Run."""
+        """The job's worker: do the work, free everything, then report the end.
+
+        A terminal status lets the next ``start`` in, so it is published last:
+        by then the dataset is released and the shared process and dataset
+        references are cleared, and nothing here runs into the next job.
+        """
         dataset = self._job_dataset
         assert dataset is not None
+        end: Dict = {"status": "failed", "error": "Training was interrupted",
+                     "message": "Training failed", "progress": 0}
         try:
-            if self.get_job().task == FACE:
-                self._run_face(job_id, dataset)
-                return
-            if base_model:
-                # The device model's last best.pt, through the gateway (this
-                # service has no access to the inference-side model volume).
-                self._set(message=f"Fetching base weights from {base_model}…")
-                weights_path = fetch_weights(self._config.GATEWAY_ADDR, base_model,
-                                             self._config.base_dir)
-            task = self.get_job().task or "detect"
-            # A classifier sees the whole frame: no tile crops.
-            classify = task == "classify"
-            self._set(message="Sorting the images into class folders…" if classify
-                      else "Slicing the dataset into training tiles…")
-            split = dataset.build_split(
-                job_id,
-                tile=None if classify else getattr(self._config, "TRAIN_TILE", "auto"),
-                overlap=getattr(self._config, "TRAIN_TILE_OVERLAP", 0.2),
-                min_visible=getattr(self._config, "TRAIN_TILE_MIN_VISIBLE", 0.25),
-            )
-            self._set(status="training", progress=5, geometry=split.geometry,
-                      message=f"Training {epochs} epochs…")
-
-            cmd = build_trainer_argv(
-                self._config, split.yaml_path, weights_path,
-                epochs=epochs, patience=patience, batch=batch, job_id=job_id,
-                imgsz=img_size_for(self._config, task),
-            )
-
-            env = os.environ.copy()
-            env["PYTHONPATH"] = "/app/training-service"
-
-            logger.info("Starting trainer subprocess for job %s", job_id)
-            with self._lock:
-                self._process = subprocess.Popen(
-                    cmd, env=env, start_new_session=True,
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                )
-                proc = self._process
-
-            stderr_thread = threading.Thread(
-                target=self._drain_stderr, args=(proc,), daemon=True,
-                name=f"training-stderr-{job_id[:8]}",
-            )
-            stderr_thread.start()
-
-            # Watchdog: stdout consumption below blocks until the trainer
-            # exits, so hang detection has to come from the side. It fires on
-            # output silence (stalled/hung trainer), not on total duration —
-            # long runs are legitimate. `timed_out` carries the kill reason.
-            self._last_output = time.monotonic()
-            timed_out: list = []
-            watchdog = threading.Thread(
-                target=self._watch_trainer, args=(proc, timed_out),
-                daemon=True, name=f"training-watchdog-{job_id[:8]}",
-            )
-            watchdog.start()
-            best_path, last_path = self._consume_stdout(proc, epochs)
-            proc.wait()
-
-            if timed_out:
-                raise RuntimeError(timed_out[0])
-            if self._cancel_requested:
-                self._set(status="canceled", message="Training canceled", progress=0)
-                return
-            if proc.returncode != 0 or best_path is None:
-                raise RuntimeError(
-                    self.get_job().error or
-                    f"Trainer exited with code {proc.returncode}"
-                )
-
-            if self.get_job().federated:
-                # Federated round: the hub collects last.pt for averaging, so
-                # the result stays on-device instead of going through the
-                # model-upload/conversion route.
-                assert self._weights is not None
-                weights_id = self._weights.stash_file(last_path or best_path, task=task)
-                self._set(status="done", progress=100,
-                          result_weights_id=weights_id,
-                          message="Training complete; weights retained for aggregation")
-                logger.info("Job %s done; weights stashed as %s", job_id, weights_id)
-            else:
-                conversion_job_id = self._upload_best(best_path)
-                self._set(status="done", progress=100,
-                          conversion_job_id=conversion_job_id,
-                          message="Training complete; model uploaded for conversion")
-                logger.info("Job %s done; conversion job %s", job_id, conversion_job_id)
-
+            end = self._train(job_id, dataset, epochs, batch, patience, weights_path,
+                              base_model)
+        except _Canceled:
+            logger.info("Job %s canceled", job_id)
+            end = {"status": "canceled", "message": "Training canceled", "progress": 0}
         except Exception as exc:  # noqa: BLE001 - job state carries the failure
             logger.exception("Training job %s failed: %s", job_id, exc)
-            if self._cancel_requested:
-                self._set(status="canceled", message="Training canceled", progress=0)
+            if self._settle_outcome():
+                end = {"status": "canceled", "message": "Training canceled", "progress": 0}
             else:
-                self._set(status="failed", error=str(exc),
-                          message="Training failed", progress=0)
+                end = {"status": "failed", "error": str(exc),
+                       "message": "Training failed", "progress": 0}
         finally:
             with self._lock:
                 self._process = None
@@ -453,8 +415,104 @@ class TrainingService:
             # trainer has exited — best.pt lives in runs/<job>/weights.
             shutil.rmtree(os.path.join(self._config.runs_dir, job_id, "dataset"),
                           ignore_errors=True)
+            self._set(job_id=job_id, **end)
 
-    def _run_face(self, job_id: str, dataset: DatasetService) -> None:
+    def _train(self, job_id: str, dataset: DatasetService, epochs: int, batch: int,
+               patience: int, weights_path: str, base_model: str) -> Dict:
+        """Everything between the start and the end of a job; returns the
+        fields of its ``done`` state. A failure or a cancel is raised."""
+        self._check_canceled()
+        if self.get_job().task == FACE:
+            return self._run_face(job_id, dataset)
+        if base_model:
+            # The device model's last best.pt, through the gateway (this
+            # service has no access to the inference-side model volume).
+            self._set(message=f"Fetching base weights from {base_model}…")
+            weights_path = fetch_weights(self._config.GATEWAY_ADDR, base_model,
+                                         self._config.base_dir)
+            self._check_canceled()
+        task = self.get_job().task or "detect"
+        # A classifier sees the whole frame: no tile crops.
+        classify = task == "classify"
+        self._set(message="Sorting the images into class folders…" if classify
+                  else "Slicing the dataset into training tiles…")
+        split = dataset.build_split(
+            job_id,
+            tile=None if classify else getattr(self._config, "TRAIN_TILE", "auto"),
+            overlap=getattr(self._config, "TRAIN_TILE_OVERLAP", 0.2),
+            min_visible=getattr(self._config, "TRAIN_TILE_MIN_VISIBLE", 0.25),
+        )
+        self._check_canceled()
+        self._set(status="training", progress=5, geometry=split.geometry,
+                  message=f"Training {epochs} epochs…")
+
+        cmd = build_trainer_argv(
+            self._config, split.yaml_path, weights_path,
+            epochs=epochs, patience=patience, batch=batch, job_id=job_id,
+            imgsz=img_size_for(self._config, task),
+        )
+
+        env = os.environ.copy()
+        env["PYTHONPATH"] = "/app/training-service"
+
+        logger.info("Starting trainer subprocess for job %s", job_id)
+        with self._lock:
+            # Same lock as cancel(): it either set the flag before this
+            # check or finds the process to signal.
+            self._check_canceled()
+            self._process = subprocess.Popen(
+                cmd, env=env, start_new_session=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            proc = self._process
+
+        stderr_thread = threading.Thread(
+            target=self._drain_stderr, args=(proc,), daemon=True,
+            name=f"training-stderr-{job_id[:8]}",
+        )
+        stderr_thread.start()
+
+        # Watchdog: stdout consumption below blocks until the trainer
+        # exits, so hang detection has to come from the side. It fires on
+        # output silence (stalled/hung trainer), not on total duration —
+        # long runs are legitimate. `timed_out` carries the kill reason.
+        self._last_output = time.monotonic()
+        timed_out: list = []
+        watchdog = threading.Thread(
+            target=self._watch_trainer, args=(proc, timed_out),
+            daemon=True, name=f"training-watchdog-{job_id[:8]}",
+        )
+        watchdog.start()
+        best_path, last_path = self._consume_stdout(proc, epochs)
+        proc.wait()
+
+        if timed_out:
+            raise RuntimeError(timed_out[0])
+        self._check_canceled()
+        if proc.returncode != 0 or best_path is None:
+            raise RuntimeError(
+                self.get_job().error or
+                f"Trainer exited with code {proc.returncode}"
+            )
+
+        # Last chance to cancel: from here the result is stored or uploaded.
+        if self._settle_outcome():
+            raise _Canceled
+        if self.get_job().federated:
+            # Federated round: the hub collects last.pt for averaging, so
+            # the result stays on-device instead of going through the
+            # model-upload/conversion route.
+            assert self._weights is not None
+            weights_id = self._weights.stash_file(last_path or best_path, task=task)
+            logger.info("Job %s done; weights stashed as %s", job_id, weights_id)
+            return {"status": "done", "progress": 100, "result_weights_id": weights_id,
+                    "message": "Training complete; weights retained for aggregation"}
+        conversion_job_id = self._upload_best(best_path)
+        logger.info("Job %s done; conversion job %s", job_id, conversion_job_id)
+        return {"status": "done", "progress": 100, "conversion_job_id": conversion_job_id,
+                "message": "Training complete; model uploaded for conversion"}
+
+    def _run_face(self, job_id: str, dataset: DatasetService) -> Dict:
         """Gallery build: package the labeled photos and upload the package.
 
         No trainer runs. The ``.faces`` package goes through the model-upload
@@ -469,14 +527,13 @@ class TrainingService:
             package, count = dataset.build_face_package(job_id, self.get_job().model_name)
             self._set(progress=50, geometry="",
                       message=f"Packaged {count} enrollment photos")
-            if self._cancel_requested:
-                self._set(status="canceled", message="Training canceled", progress=0)
-                return
+            if self._settle_outcome():
+                raise _Canceled
             conversion_job_id = self._upload_best(package, suffix=FACE_PACKAGE_SUFFIX)
-            self._set(status="done", progress=100,
-                      conversion_job_id=conversion_job_id,
-                      message="Photos uploaded; building the face gallery")
             logger.info("Job %s done; face gallery job %s", job_id, conversion_job_id)
+            return {"status": "done", "progress": 100,
+                    "conversion_job_id": conversion_job_id,
+                    "message": "Photos uploaded; building the face gallery"}
         finally:
             if package and os.path.exists(package):
                 os.remove(package)

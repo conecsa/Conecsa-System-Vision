@@ -33,6 +33,10 @@ UNKNOWN_FACE = "unknown"
 
 _COLOR_SUFFIX = re.compile(r"\s*#[0-9a-fA-F]{6}$")
 
+#: A class entry's optional display colour: ``#rgb`` or ``#rrggbb`` as its last
+#: token, after whitespace (the rule the UIs parse entries with).
+_COLOR_TOKEN = re.compile(r"\s+#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
+
 #: Characters a class entry may carry: the dataset name policy plus the
 #: ``#`` of an optional ``" #rrggbb"`` colour suffix (safe in a single-quoted
 #: YAML scalar, in a ``.txt`` sidecar line and in an HTTP header).
@@ -58,6 +62,13 @@ def task_or_default(value: object) -> str:
         return DEFAULT_TASK
     value = value.strip()
     return value or DEFAULT_TASK
+
+
+def class_name_of(entry: str) -> str:
+    """A class entry's name, without the optional display colour: ``Cap`` for
+    ``Cap #12abef`` and ``Cap #fff``. A last token that is not a colour
+    (``item #3``) belongs to the name, and letter case is kept."""
+    return _COLOR_TOKEN.sub("", entry.strip())
 
 
 def person_key(entry: object) -> str:

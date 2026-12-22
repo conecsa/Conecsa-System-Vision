@@ -15,10 +15,37 @@ use super::dataset_delete_modal::DatasetDeleteModal;
 use super::dataset_name_modal::DatasetNameModal;
 use super::dataset_upload_modal::DatasetUploadModal;
 
+/// One list request at a time: changes that arrive while one is out (another
+/// client labeling sends an event per image) are covered by a single request
+/// after it, and replies never arrive out of order.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Coalesce {
+    busy: bool,
+    again: bool,
+}
+
+impl Coalesce {
+    /// Ask for a refresh; `true` when the caller must run it now.
+    pub(super) fn ask(&mut self) -> bool {
+        self.again = self.busy;
+        !std::mem::replace(&mut self.busy, true)
+    }
+
+    /// A refresh ended; `true` when it must run once more.
+    pub(super) fn done(&mut self) -> bool {
+        self.busy = std::mem::take(&mut self.again);
+        self.busy
+    }
+}
+
 /// Dataset gallery: cards for every dataset (cover, name, counts) plus
 /// create/upload entry points. Selecting a card opens the dataset editor.
 #[component]
 pub(super) fn DatasetGallery(
+    /// Changes when any client changed a dataset: the list is read again.
+    datasets_refresh: ReadSignal<u32>,
+    /// The dataset a job is training on (badge on its card), empty without one.
+    training_dataset: ReadSignal<String>,
     on_open: Callback<DatasetSummary>,
     set_error_msg: WriteSignal<String>,
     set_success_msg: WriteSignal<String>,
@@ -26,8 +53,6 @@ pub(super) fn DatasetGallery(
     let i18n = use_i18n();
     let (datasets, set_datasets) = signal(Vec::<DatasetSummary>::new());
     let (loading, set_loading) = signal(true);
-    // dataset_id of a currently running training job (badge on its card).
-    let (training_ds, set_training_ds) = signal(String::new());
 
     let (show_create, set_show_create) = signal(false);
     let (show_upload, set_show_upload) = signal(false);
@@ -39,30 +64,36 @@ pub(super) fn DatasetGallery(
 
     // NOTE: signal writes after an `.await` use the `try_*` variants — the
     // page can unmount while a request is in flight (see training_view.rs).
+    let requests = StoredValue::new(Coalesce::default());
     let refresh = move || {
+        if requests.try_update_value(Coalesce::ask) != Some(true) {
+            return;
+        }
         let locale = i18n.get_locale_untracked();
         spawn_local(async move {
-            match api::list_datasets().await {
-                Ok(r) => {
-                    let _ = set_datasets.try_set(r.datasets);
+            loop {
+                match api::list_datasets().await {
+                    Ok(r) => {
+                        let _ = set_datasets.try_set(r.datasets);
+                    }
+                    Err(e) => {
+                        let _ = set_error_msg
+                            .try_set(td_string!(locale, training::failed_load_datasets, err = e));
+                    }
                 }
-                Err(e) => {
-                    let _ = set_error_msg
-                        .try_set(td_string!(locale, training::failed_load_datasets, err = e));
+                let _ = set_loading.try_set(false);
+                if requests.try_update_value(Coalesce::done) != Some(true) {
+                    break;
                 }
             }
-            let _ = set_loading.try_set(false);
         });
     };
-    refresh();
-
-    spawn_local(async move {
-        if let Ok(j) = api::get_training_status().await {
-            if j.is_active() {
-                let _ = set_training_ds.try_set(j.dataset_id);
-            }
-        }
+    // On mount, and whenever any client changes a dataset.
+    Effect::new(move |_| {
+        datasets_refresh.track();
+        refresh();
     });
+    let empty = Memo::new(move |_| datasets.with(Vec::is_empty));
 
     // ── create ────────────────────────────────────────────────────────────────
 
@@ -250,10 +281,9 @@ pub(super) fn DatasetGallery(
             </div>
 
             {move || {
-                let items = datasets.get();
                 if loading.get() {
                     view! { <p class="ui-help italic">{t_string!(i18n, training::loading_datasets)}</p> }.into_any()
-                } else if items.is_empty() {
+                } else if empty.get() {
                     view! {
                         <p class="ui-help italic">
                             {t_string!(i18n, training::no_datasets_yet)}
@@ -265,11 +295,12 @@ pub(super) fn DatasetGallery(
                             <For
                                 each=move || datasets.get()
                                 key=|ds| (ds.dataset_id.clone(), ds.name.clone(),
-                                          ds.cover_image_id.clone(), ds.image_count)
+                                          ds.cover_image_id.clone(), ds.image_count,
+                                          ds.labeled_count, ds.class_count)
                                 children=move |ds: DatasetSummary| {
                                     let ds_id = ds.dataset_id.clone();
                                     let training =
-                                        Signal::derive(move || training_ds.get() == ds_id);
+                                        Signal::derive(move || training_dataset.get() == ds_id);
                                     view! {
                                         <DatasetCard
                                             dataset=ds

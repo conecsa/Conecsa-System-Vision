@@ -2,13 +2,11 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Side-by-side stereo combine, shared by training-service and api-gateway.
+"""Side-by-side stereo combine, shared by every service that shows the camera.
 
-The USB stereo camera packs the two eyes left|right in one frame. This is a
-pure-function copy of the inference-service's blend
-(`FrameCodecService.combine_stereo`), so dataset capture and the training
-preview match the live detector. The inference hot path keeps its own copy so
-a change here never affects detection.
+The USB stereo camera packs the two eyes left|right in one frame. The
+inference pipeline, the dataset capture and the training preview all blend them
+here, so a model is trained on the pictures it will see.
 """
 from typing import Optional, overload
 

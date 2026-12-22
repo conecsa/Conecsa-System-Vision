@@ -6,8 +6,8 @@
 Consumer service - owns the shared-memory transport with the webcam-server.
 
 A single always-on background thread polls the POSIX SHM segment and publishes
-the latest frame (cheap: just stores the JPEG bytes + a monotonically increasing
-sequence number; no decode here). The processing pipeline reads from this
+the latest frame (cheap: just stores what the camera delivered + a monotonically
+increasing sequence number; no decode or encode here). The processing pipeline reads from this
 latest-frame slot, so the capture is consumed once regardless of how many
 pipeline lanes are attached.
 
@@ -21,7 +21,7 @@ import logging
 import threading
 import time
 from dataclasses import dataclass
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, List, Optional
 
 # noinspection PyPackageRequirements
 import numpy as np  # ships in conecsa-os-base:base
@@ -31,7 +31,6 @@ from conecsa_shm.mosaic import IpCameraRings
 # api/proto is created by Dockerfile.inference-service (and shimmed onto sys.path by
 # tests/conftest.py); it does not exist in the checkout, so it is unresolvable statically.
 from ..proto import shm_pb2  # pyright: ignore[reportMissingImports]
-from .frame_codec import encode_frame
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +42,8 @@ _COUNT_REFRESH_S = 0.25
 class CapturedFrame:
     """One unit of capture: a single frame, or the IP cameras' latest set.
 
-    ``jpg``/``npy`` carry a single-camera frame (as before). ``cameras`` is set
+    A single-camera frame is in the form the camera delivers it: ``npy`` (BGR)
+    from a raw one, ``jpg`` from one that sends JPEG. ``cameras`` is set
     instead for the IP camera source: the latest frame of each configured
     camera in mosaic order, ``None`` for one without a recent frame.
     """
@@ -103,10 +103,11 @@ class ConsumerService:
                 frame_data, last_cam_seq = result
 
                 if isinstance(frame_data, np.ndarray):
-                    # Raw-RGB producer → already a BGR ndarray. Encode a JPEG so
-                    # the raw passthrough stream keeps working.
+                    # Raw producer → already the BGR ndarray the pipeline
+                    # wants. (The raw video feed is the gateway's, straight
+                    # from the ring.)
                     npy = frame_data
-                    jpg = encode_frame(npy)
+                    jpg = None
                 else:
                     # JPEG producer (common path): keep only the bytes and defer
                     # decoding to the pipeline, which decodes at a reduced scale
@@ -184,19 +185,8 @@ class ConsumerService:
 
     # ── Latest-frame access (fan-out) ──
 
-    def wait_for(
-        self, last_seq: int, timeout: float = 5.0
-    ) -> Tuple[int, Optional[bytes], Optional[np.ndarray]]:
-        """Block until a frame newer than ``last_seq`` arrives (or timeout).
-
-        Returns ``(seq, jpg, npy)``; ``seq`` equals ``last_seq`` (with ``None``
-        payloads) when the wait timed out without a new frame.
-        """
-        got = self.wait_for_frame(last_seq, timeout)
-        return got.seq, got.jpg, got.npy
-
     def wait_for_frame(self, last_seq: int, timeout: float = 5.0) -> CapturedFrame:
-        """Like :meth:`wait_for`, with the IP cameras' set when that is the source.
+        """Block until a frame newer than ``last_seq`` arrives (or timeout).
 
         On timeout the result carries ``last_seq`` and no payload.
         """

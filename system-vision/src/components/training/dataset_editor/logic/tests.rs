@@ -245,11 +245,13 @@ fn default_base_model_only_when_engine_keeps_a_checkpoint() {
 // ── train gate ───────────────────────────────────────────────────────────────
 
 #[wasm_bindgen_test]
-fn can_train_requires_min_images_a_class_and_a_label() {
-    assert!(can_train(20, 1, 20, true));
-    assert!(!can_train(19, 1, 20, true));
+fn can_train_requires_min_images_a_class_and_two_labels() {
+    assert!(can_train(20, 2, 20, true));
+    // Nothing left to validate on.
+    assert!(!can_train(20, 1, 20, true));
+    assert!(!can_train(19, 2, 20, true));
     assert!(!can_train(20, 0, 20, true));
-    assert!(!can_train(20, 1, 20, false));
+    assert!(!can_train(20, 2, 20, false));
 }
 
 #[wasm_bindgen_test]
@@ -267,7 +269,7 @@ fn labeled_count_counts_only_labeled_images() {
 // ── classification gate ──────────────────────────────────────────────────────
 
 #[wasm_bindgen_test]
-fn labeled_class_count_counts_distinct_image_classes() {
+fn labeled_class_count_counts_the_classes_with_enough_images() {
     let images: Vec<TrainingImageInfo> = serde_json::from_value(serde_json::json!([
         { "image_id": "a", "created_at": 0, "labeled": true, "box_count": 0, "image_class": 0 },
         { "image_id": "b", "created_at": 0, "labeled": true, "box_count": 0, "image_class": 0 },
@@ -276,9 +278,11 @@ fn labeled_class_count_counts_distinct_image_classes() {
     ]))
     .unwrap();
     // Class 0 is a real class; the unlabeled image counts for nothing.
-    assert_eq!(labeled_class_count(&images), 2);
-    assert_eq!(labeled_class_count(&images[..2]), 1);
-    assert_eq!(labeled_class_count(&[]), 0);
+    assert_eq!(labeled_class_count(&images, 1), 2);
+    assert_eq!(labeled_class_count(&images[..2], 1), 1);
+    // Only class 0 has an image to train and another to validate on.
+    assert_eq!(labeled_class_count(&images, 2), 1);
+    assert_eq!(labeled_class_count(&[], 1), 0);
 }
 
 #[wasm_bindgen_test]
@@ -365,3 +369,4 @@ fn with_nothing_open_a_step_opens_an_end() {
     assert_eq!(neighbor_image(&[], Some("a"), ImageStep::Next), None);
     assert_eq!(neighbor_image(&[], None, ImageStep::First), None);
 }
+

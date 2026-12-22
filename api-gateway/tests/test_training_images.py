@@ -119,7 +119,7 @@ class TestLabelRoutes:
     def test_get_reports_the_image_class(self, client, labels_stub):
         resp = client.get(self.URL)
         assert resp.get_json() == {"image_id": "i1", "boxes": [], "polygons": [],
-                                   "image_class": 0}
+                                   "image_class": 0, "class_revision": 0}
 
     def test_put_an_image_class(self, client, labels_stub):
         resp = client.put(self.URL, json={"image_class": 2})
@@ -134,7 +134,15 @@ class TestLabelRoutes:
         assert labels_stub[0].boxes[0].class_id == 1
         assert not labels_stub[0].HasField("image_class")
 
-    @pytest.mark.parametrize("body", [{}, {"boxes": "x"}, {"image_class": "cat"}])
+    def test_the_class_revision_of_the_ids_is_relayed(self, client, labels_stub):
+        assert client.put(self.URL, json={"boxes": [], "class_revision": 0}).status_code == 200
+        assert client.put(self.URL, json={"boxes": []}).status_code == 200
+        assert labels_stub[0].HasField("class_revision")
+        assert not labels_stub[1].HasField("class_revision"), "unsaid is not zero"
+
+    @pytest.mark.parametrize("body", [{}, {"boxes": "x"}, {"image_class": "cat"},
+                                      {"boxes": [], "class_revision": -1},
+                                      {"boxes": [], "class_revision": "1"}])
     def test_a_malformed_body_is_refused_and_not_relayed(self, client, labels_stub, body):
         resp = client.put(self.URL, json=body)
         assert resp.status_code == 400

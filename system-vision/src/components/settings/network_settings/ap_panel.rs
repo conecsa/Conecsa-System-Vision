@@ -5,6 +5,7 @@
 use crate::api;
 use crate::api::ApStatus;
 use crate::components::common::access_point::passphrase_is_valid;
+use crate::components::common::reply_order::ReplyOrder;
 use crate::i18n::*;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -33,10 +34,18 @@ pub(super) fn AccessPointPanel(
     let (channel, set_channel) = signal(0u32);
     let (busy, set_busy) = signal(false);
 
+    // Writes after an `.await` use the `try_*` variants: the panel can be gone
+    // by the time an answer arrives.
+    let order = StoredValue::new(ReplyOrder::default());
     let reload = move || {
+        let Some(request) = order.try_update_value(ReplyOrder::ask) else {
+            return;
+        };
         spawn_local(async move {
-            if let Ok(st) = api::get_ap_status().await {
-                status.set(Some(st));
+            if let Ok(st) = api::get_ap_status().await
+                && order.try_update_value(|o| o.accept(request)) == Some(true)
+            {
+                let _ = status.try_set(Some(st));
             }
         });
     };
@@ -60,16 +69,22 @@ pub(super) fn AccessPointPanel(
             return;
         }
         set_busy.set(true);
+        let channel = channel.get_untracked();
         spawn_local(async move {
-            match api::start_ap(secret, channel.get_untracked()).await {
+            match api::start_ap(secret, channel).await {
                 Ok(resp) if resp.success => {
-                    set_passphrase.set(String::new());
-                    set_success_msg.set(resp.message);
+                    let _ = set_passphrase.try_set(String::new());
+                    let _ = set_success_msg.try_set(resp.message);
                 }
-                Ok(resp) => set_error_msg.set(resp.message),
-                Err(e) => set_error_msg.set(td_string!(locale, settings::ap_start_failed, err = e)),
+                Ok(resp) => {
+                    let _ = set_error_msg.try_set(resp.message);
+                }
+                Err(e) => {
+                    let _ = set_error_msg
+                        .try_set(td_string!(locale, settings::ap_start_failed, err = e));
+                }
             }
-            set_busy.set(false);
+            let _ = set_busy.try_set(false);
             reload();
         });
     };
@@ -79,11 +94,18 @@ pub(super) fn AccessPointPanel(
         set_busy.set(true);
         spawn_local(async move {
             match api::stop_ap().await {
-                Ok(resp) if resp.success => set_success_msg.set(resp.message),
-                Ok(resp) => set_error_msg.set(resp.message),
-                Err(e) => set_error_msg.set(td_string!(locale, settings::ap_stop_failed, err = e)),
+                Ok(resp) if resp.success => {
+                    let _ = set_success_msg.try_set(resp.message);
+                }
+                Ok(resp) => {
+                    let _ = set_error_msg.try_set(resp.message);
+                }
+                Err(e) => {
+                    let _ = set_error_msg
+                        .try_set(td_string!(locale, settings::ap_stop_failed, err = e));
+                }
             }
-            set_busy.set(false);
+            let _ = set_busy.try_set(false);
             reload();
         });
     };

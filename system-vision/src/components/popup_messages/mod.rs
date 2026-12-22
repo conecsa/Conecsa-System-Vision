@@ -6,4 +6,7 @@ mod alert_message;
 mod popup_messages;
 mod stream_info_message;
 
+#[cfg(test)]
+mod tests;
+
 pub use popup_messages::PopupMessages;

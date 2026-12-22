@@ -110,6 +110,10 @@ class DetectionBufferService(BoundedSqliteQueue):
         self._last_sample: Optional[float] = None
         self._hub_seen = False
         self._last_sig: Optional[str] = None
+        # Signature of the newest row written (read back from the row after a
+        # restart): sampling can skip a state, so the newest record is not
+        # always the state the hub finds on its first poll.
+        self._buffered_sig: Optional[str] = None
         # No pull yet = offline: a device rebooting mid-outage must buffer the
         # scene it wakes up to. Booting next to a live hub is fine too — the
         # first snapshot poll (~1s) lands before the pipeline produces frames,
@@ -151,8 +155,18 @@ class DetectionBufferService(BoundedSqliteQueue):
 
     # ── hub-contact tracking (gRPC pool threads) ─────────────────────────────
 
-    def note_snapshot_pull(self) -> None:
-        """Record a hub snapshot pull (the hub-is-online heartbeat)."""
+    def note_snapshot_pull(self, clock_synced: bool = False) -> None:
+        """Record a hub snapshot pull (the hub-is-online heartbeat).
+
+        ``clock_synced`` is the gateway saying the wall clock agrees with the
+        hub's right now; only then is this boot's sync anchor refreshed. The
+        pull itself proves the hub's identity, not its clock: the hub's time
+        arrives on another request and its step can be skipped or fail, and
+        an anchor taken from an unsynchronized clock would misdate every
+        record of this boot that outlives a reboot.
+        """
+        if clock_synced:
+            self.note_clock_sync()
         with self._lock:
             self._last_pull = self._clock()
             if self._hub_seen or self._disabled:
@@ -223,18 +237,52 @@ class DetectionBufferService(BoundedSqliteQueue):
             if self._disabled or not self._offline():
                 return
             try:
+                boot, mono = self._capture_stamp()
                 self._db().execute(
                     "INSERT INTO buffered_detections"
-                    " (captured_at, payload, frame, frame_is_raw, size_bytes)"
-                    " VALUES (?, ?, ?, ?, ?)",
-                    (time.time(), payload, frame_bytes, int(frame_is_raw), size),
+                    " (captured_at, payload, frame, frame_is_raw, size_bytes,"
+                    "  boot_id, captured_mono)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (self._wall(), payload, frame_bytes, int(frame_is_raw), size,
+                     boot, mono),
                 )
                 self._db().commit()
                 self._count += 1
                 self._bytes += size
+                self._buffered_sig = sig
                 self._evict_over_caps()
             except sqlite3.Error:
                 self._handle_db_error("observe")
+
+    def holds_latest(self, sig: str) -> bool:
+        """Whether the newest buffered record is the state ``sig`` describes.
+
+        The hub asks through the snapshot (``backlog_holds_latest``) before it
+        treats the live state as one the drain will deliver. A pending count
+        alone does not say so: offline results are sampled, so a state that
+        came and stayed inside one sampling interval is in no record.
+        """
+        with self._lock:
+            if self._disabled or self._count <= 0:
+                return False
+            if self._buffered_sig is None:
+                try:
+                    row = self._db().execute(
+                        "SELECT payload FROM buffered_detections"
+                        " ORDER BY id DESC LIMIT 1").fetchone()
+                except sqlite3.Error:
+                    self._handle_db_error("holds_latest")
+                    return False
+                if row is None:
+                    return False
+                try:
+                    record = json.loads(row[0])
+                    self._buffered_sig = signature(
+                        record.get("detections") or [], int(record.get("total", 0)),
+                        str(record.get("model", "")))
+                except (ValueError, TypeError, AttributeError):
+                    return False
+            return self._buffered_sig == sig
 
     # ── internals ─────────────────────────────────────────────────────────────
 

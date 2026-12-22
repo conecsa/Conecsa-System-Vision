@@ -65,6 +65,7 @@ import os
 import queue
 import threading
 import time
+from functools import partial
 from typing import Any, List, Optional
 
 # noinspection PyPackageRequirements
@@ -181,12 +182,11 @@ class ProcessingPipelineService:
         # IP camera mosaic cell, read once (MOSAIC_CELL_WIDTH/HEIGHT).
         self._cell = cell_size_from_env()
 
-        # Last successfully encoded frame — re-emitted while output is frozen
-        # (GPIO trigger pin low, or detection trigger disabled). Written by the
-        # encode thread and every prepare lane, read by the prepare lanes: a
-        # single reference assignment, so readers see either the previous or
-        # the new complete frame, never a torn one — no lock needed.
+        # The newest encoded frame and the camera frame it was made from —
+        # re-emitted while output is frozen (GPIO trigger pin low, or detection
+        # trigger disabled). Read and written under ``_publish_lock``.
         self._frozen: Optional[bytes] = None
+        self._frozen_seq = 0
 
         # Run gate: the pipeline only does work while detection is running.
         self._gate = threading.Condition(threading.Lock())
@@ -197,6 +197,11 @@ class ProcessingPipelineService:
         self._draining = False
         self._inflight = 0
         self._inflight_cv = threading.Condition(threading.Lock())
+        # The current run: every frame carries the one it was claimed in, down
+        # to the encoder. ``drain`` does not wait for the encode stage, so a
+        # frame of the previous run can surface after ``resume``. Changed and
+        # checked under ``_publish_lock``.
+        self._run = 0
         # Frames rejected because the runtime changed under them (StaleGeneration).
         self.stale_drops = 0
 
@@ -275,9 +280,24 @@ class ProcessingPipelineService:
         return quiesced
 
     def resume(self) -> None:
-        """Reopen the detection path after the runtime transition completed."""
+        """Reopen the detection path after the runtime transition completed.
+
+        A new run begins: whatever is left of the drained one is discarded.
+        """
         self._clear_fps_window()
+        if self._draining:
+            with self._publish_lock:
+                self._run += 1
         self._draining = False
+
+    def _counts(self, run: Optional[int]) -> bool:
+        """Whether a frame of ``run`` may still add to the published stats.
+
+        Only conclusive while the lock guarding those stats is held (they take
+        it as ``counts``): checked before, a whole stop and resume fits between
+        the check and the write.
+        """
+        return not self._draining and (run is None or run == self._run)
 
     def _reset_run_stats(self) -> None:
         """Zero the published stats and the rolling FPS window."""
@@ -349,8 +369,13 @@ class ProcessingPipelineService:
 
     # ── Publish ──
 
-    def _publish(self, jpg: bytes, seq: int) -> None:
+    def _publish(self, jpg: bytes, seq: int, run: Optional[int] = None) -> bool:
         """Publish a processed frame, keeping display in camera-frame order.
+
+        Returns whether it went out. A frame of a finished ``run`` never does.
+        The newest frame is also what a frozen output shows (see
+        :meth:`_publish_frozen`), even when a re-emission already took its
+        turn: the picture itself is newer than the one repeated.
 
         ``seq`` is the source camera-frame sequence; frames older than the last
         published one (a slower lane finishing after a newer frame already went
@@ -365,11 +390,31 @@ class ProcessingPipelineService:
         plus a few header stores, so holding the lock costs nothing visible.
         """
         with self._publish_lock:
-            if seq <= self._last_published_seq:
-                return
-            self._last_published_seq = seq
-            if self._proc_shm is not None:
-                self._proc_shm.publish(jpg)
+            if run is not None and run != self._run:
+                return False
+            if seq > self._frozen_seq:
+                self._frozen, self._frozen_seq = jpg, seq
+            return self._write_locked(jpg, seq)
+
+    def _publish_frozen(self, seq: int) -> bool:
+        """Repeat the newest frame in the turn of camera frame ``seq``.
+
+        Returns ``False`` when there is none yet.
+        """
+        with self._publish_lock:
+            if self._frozen is None:
+                return False
+            self._write_locked(self._frozen, seq)
+            return True
+
+    def _write_locked(self, jpg: bytes, seq: int) -> bool:
+        """Write to the ring unless a newer frame went out (lock held)."""
+        if seq <= self._last_published_seq:
+            return False
+        self._last_published_seq = seq
+        if self._proc_shm is not None:
+            self._proc_shm.publish(jpg)
+        return True
 
     # ── Stage A — decode / color / stereo / preprocess (+ gate & freeze) ──
 
@@ -404,9 +449,12 @@ class ProcessingPipelineService:
 
                 # GPIO trigger gate: pin low → freeze output (re-emit last frame).
                 if not self._gpio.should_process_frame():
-                    if self._frozen is not None:
-                        self._publish(self._frozen, seq)
+                    self._publish_frozen(seq)
                     continue
+                # The newest trigger this frame may answer: it passed the
+                # GPIO gate now, so a trigger that fires later (while it is
+                # still being decoded) waits for the next frame.
+                trigger_mark = self._trigger_mark()
 
                 regions = cameras = None
                 if grabbed.cameras is not None:
@@ -421,17 +469,18 @@ class ProcessingPipelineService:
 
                 # Detection trigger disabled → freeze (re-emit, or make one).
                 if not self._detection.get_trigger_status():
-                    if self._frozen is not None:
-                        self._publish(self._frozen, seq)
-                    else:
+                    if not self._publish_frozen(seq):
                         self._emit_off(frame, seq)
                     continue
 
                 # Active detection path → hand off to the inference stage. Not
-                # while draining: the runtime is about to change under us.
+                # while draining: the runtime is about to change under us. The
+                # run is read first, so a swap in between outdates this frame.
+                run = self._run
                 if (self._detection.is_running and self._detection.is_model_loaded()
                         and not self._draining):
-                    self._dispatch_detection(frame, seq, t_grab, regions, cameras)
+                    self._dispatch_detection(frame, seq, t_grab, regions, cameras,
+                                             trigger_mark, run)
                 else:
                     # Detection off → "Detection Off" overlay.
                     self._emit_off(frame, seq)
@@ -441,7 +490,8 @@ class ProcessingPipelineService:
 
     def _dispatch_detection(self, frame: np.ndarray, seq: int,
                             t_grab: Optional[float] = None, regions=None,
-                            cameras: Optional[List[dict]] = None) -> None:
+                            cameras: Optional[List[dict]] = None,
+                            trigger_mark: int = 0, run: int = 0) -> None:
         """Preprocess ``frame`` and hand it to the inference stage.
 
         The frame counts as in flight from before ``prepare`` (which touches
@@ -449,21 +499,50 @@ class ProcessingPipelineService:
         the count; every other exit releases it. ``t_grab`` (monotonic) rides
         along so stage D can report the frame's age at publication.
         ``regions``/``cameras`` describe an IP camera mosaic (see
-        :meth:`_compose_cameras`); ``None`` for a single camera.
+        :meth:`_compose_cameras`); ``None`` for a single camera. ``run`` is the
+        run the frame was claimed in (see ``self._run``).
+
+        The frame is admitted here: it takes the waiting triggers up to
+        ``trigger_mark`` and carries their ids to stage C, which resolves
+        them with this frame's result. Every exit that drops the frame hands
+        them back so the next admitted frame answers them.
         """
         self._begin_inflight()
         handed = False
+        triggers: tuple = ()
         try:
             prepared = self._detection.prepare(frame, regions=regions)
             if prepared is None:
                 self._emit_off(frame, seq)
                 return
             generation, input_data, meta = prepared
+            triggers = self._admit_triggers(trigger_mark)
             handed = self._handoff(
-                self._q_infer, (seq, generation, frame, input_data, meta, t_grab, cameras))
+                self._q_infer,
+                (seq, generation, frame, input_data, meta, t_grab, cameras, triggers, run))
         finally:
             if not handed:
+                self._release_triggers(triggers)
                 self._end_inflight()
+
+    # ── Trigger correlation (see api.services.trigger_ledger) ──
+
+    def _ledger(self):
+        return getattr(self._detection, "triggers", None)
+
+    def _trigger_mark(self) -> int:
+        ledger = self._ledger()
+        return ledger.mark() if ledger is not None else 0
+
+    def _admit_triggers(self, mark: int) -> tuple:
+        ledger = self._ledger()
+        return ledger.admit(mark) if ledger is not None else ()
+
+    def _release_triggers(self, triggers: tuple) -> None:
+        if triggers:
+            ledger = self._ledger()
+            if ledger is not None:
+                ledger.release(triggers)
 
     def _compose_cameras(self, frames: List[Optional[np.ndarray]]):
         """The IP cameras' mosaic, the region each live camera fills, and the layout.
@@ -511,13 +590,15 @@ class ProcessingPipelineService:
             if item is None:
                 continue
             handed = False
+            triggers: tuple = ()
             try:
-                seq, generation, frame, input_data, meta, t_grab, cameras = item
+                (seq, generation, frame, input_data, meta, t_grab, cameras, triggers,
+                 run) = item
                 output_data, inference_time = self._detection.infer(input_data, generation)
                 handed = self._handoff(
                     self._q_finish,
                     (seq, generation, frame, output_data, meta, inference_time, t_grab,
-                     cameras))
+                     cameras, triggers, run))
                 self._progress("infer")
             except StaleGeneration as ex:
                 self.stale_drops += 1
@@ -526,6 +607,7 @@ class ProcessingPipelineService:
                 self._stage_error("infer", ex)
             finally:
                 if not handed:
+                    self._release_triggers(triggers)
                     self._end_inflight()
 
     # ── Stage C — postprocess / draw / stats (single thread) ──
@@ -539,9 +621,12 @@ class ProcessingPipelineService:
             item = self._take(self._q_finish)
             if item is None:
                 continue
+            # Triggers this frame still owes an answer; cleared once resolved,
+            # handed back to the next frame on every other exit.
+            triggers: tuple = ()
             try:
                 (seq, generation, frame, output_data, meta, inference_time, t_grab,
-                 cameras) = item
+                 cameras, triggers, run) = item
 
                 # Drop frames a faster infer lane has already superseded (out-of-order
                 # completion): no stats/GPIO churn, no wasted postprocess/encode.
@@ -563,6 +648,9 @@ class ProcessingPipelineService:
                     result = None
 
                 if result is not None:
+                    if triggers:
+                        self._detection.resolve_triggers(triggers, result)
+                        triggers = ()
                     out = result.processed_image
                     num = result.num_detections
                     # Detection counts objects; classification counts class
@@ -574,39 +662,43 @@ class ProcessingPipelineService:
                         self._detection.increment_detection_count(increment)
                     # A frame that completes while the path is draining belongs
                     # to the run being stopped: drain() zeroes the stats, and a
-                    # late completion (after a drain timeout) must not refill them.
-                    if not self._draining:
+                    # late completion (after a drain timeout) must not refill them,
+                    # nor add to the next run's.
+                    if self._counts(run):
+                        counts = partial(self._counts, run)
                         self._stats.update(
-                            fps=self._tick_fps(),
+                            fps=self._tick_fps(run),
                             inference_time=inference_time * 1000,
                             detections=num,
                             increment_frames_with_detections=(num > 0),
+                            counts=counts,
                         )
                         # Stage C service time: postprocess + counters, not the
                         # wait for the encode stage below.
                         self._stats.record_timings(
-                            finish_ms=(time.monotonic() - t_finish) * 1000.0)
+                            finish_ms=(time.monotonic() - t_finish) * 1000.0,
+                            counts=counts)
                 else:
                     out = frame
 
-                self._handoff(self._q_encode, (seq, out, t_grab))
+                self._handoff(self._q_encode, (seq, out, t_grab, run))
                 self._progress("finish")
             except Exception as ex:  # noqa: BLE001 - drop the item, keep the thread
                 self._stage_error("finish", ex)
             finally:
+                self._release_triggers(triggers)
                 self._end_inflight()
 
     # ── Stage D — JPEG encode + publish (single thread; cv2 releases the GIL) ──
 
     def _stage_encode(self) -> None:
-        """Stage D loop: JPEG-encode the drawn frame, cache it as the frozen frame
-        and publish it to the processed SHM ring."""
+        """Stage D loop: JPEG-encode the drawn frame and publish it to the processed SHM ring."""
         while not self._stop.is_set():
             item = self._take(self._q_encode)
             if item is None:
                 continue
             try:
-                seq, out, t_grab = item
+                seq, out, t_grab, run = item
                 t_encode = time.monotonic()
                 # Shrink before encode: with PROCESSING_DECODE_SCALE=1 (the default,
                 # required by tiled inference) this single-threaded stage encodes the
@@ -615,13 +707,13 @@ class ProcessingPipelineService:
                 encoded = self._codec.encode_frame(
                     downscale_for_publish(out, self._output_scale))
                 if encoded:
-                    self._frozen = encoded
-                    self._publish(encoded, seq)
-                    if not self._draining:  # see Stage C: no stats for a stopping run
+                    self._publish(encoded, seq, run)
+                    if self._counts(run):  # see Stage C: only the run going on
                         now = time.monotonic()
                         self._stats.record_timings(
                             encode_ms=(now - t_encode) * 1000.0,
-                            age_ms=(now - t_grab) * 1000.0 if t_grab is not None else None)
+                            age_ms=(now - t_grab) * 1000.0 if t_grab is not None else None,
+                            counts=partial(self._counts, run))
                 self._progress("encode")
             except Exception as ex:  # noqa: BLE001 - this is the only encoder thread
                 self._stage_error("encode", ex)
@@ -634,7 +726,6 @@ class ProcessingPipelineService:
         # Same downscale as the live path so the stream keeps one resolution.
         encoded = self._codec.encode_frame(downscale_for_publish(off, self._output_scale))
         if encoded:
-            self._frozen = encoded
             self._publish(encoded, seq)
 
     @staticmethod
@@ -665,9 +756,11 @@ class ProcessingPipelineService:
         except queue.Empty:
             return None
 
-    def _tick_fps(self) -> float:
+    def _tick_fps(self, run: Optional[int] = None) -> float:
         """Record a frame timestamp and return the rolling FPS over the last ~30."""
         with self._fps_lock:
+            if not self._counts(run):
+                return 0.0
             now = time.monotonic()
             self._frame_times.append(now)
             if len(self._frame_times) > 30:

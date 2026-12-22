@@ -327,6 +327,8 @@ class TestRpcRefusals:
             dataset_id="d1", num_shards=2, shard_index=0, seed="s"), ctx))
         assert chunks == [] and ctx.code == grpc.StatusCode.FAILED_PRECONDITION
         assert "federated" in str(ctx.details)
+        assert not servicer.CheckDatasetShards(
+            pb.ShardExportRequest(dataset_id="d1", num_shards=2), FakeContext()).success
 
     def test_sam_does_not_label_faces(self, servicer, ds):
         image_id = ds.list_images()[0].image_id

@@ -30,13 +30,15 @@ from .config import settings
 
 # Unary methods (proto rpc names) that legitimately take longer than a control
 # call: engine (de)serialization, GPU handover, an application switch (drains
-# the pipeline), training start/stop, dataset tree removal, camera capture,
-# SAM unload.
+# the pipeline), training start/stop, dataset tree removal, class removal (rewrites
+# every label file), camera capture, the shard check (reads images to find
+# copies), SAM unload.
 LONG_UNARY_METHODS = frozenset({
     "SelectModel", "ReloadModel", "DeleteModel",
     "Start", "FreeGpu", "ReleaseRuntime", "ResumeRuntime", "SetApplication",
     "StartTraining", "CancelTraining", "FinishTraining",
-    "DeleteDataset", "CaptureImage", "ReplicateImage", "UnloadSam",
+    "DeleteDataset", "RemoveClass", "CaptureImage", "ReplicateImage", "UnloadSam",
+    "CheckDatasetShards",
 })
 
 

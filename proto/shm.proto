@@ -45,7 +45,7 @@ enum CameraHealthDetail {
 // loop — no container restart required.
 //
 // The serialized message must fit the 4 KiB config region of the segment
-// header (protocol version 3). Four IP cameras at their validated maxima plus
+// header (protocol version 4). Four IP cameras at their validated maxima plus
 // every other field at the uint32 maximum take well under 2 KiB.
 message CameraConfig {
   uint32 camera_index = 1;   // V4L2 device index (/dev/videoN)

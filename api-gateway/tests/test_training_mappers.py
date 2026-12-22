@@ -142,7 +142,8 @@ class TestLabelsDict:
     def test_detection_labels_have_no_image_class(self):
         d = _labels_dict(trn_pb.Labels(image_id="i", boxes=[
             trn_pb.Box(class_id=1, cx=0.5, cy=0.5, w=0.25, h=0.25)]))
-        assert d == {"image_id": "i", "image_class": None, "polygons": [], "boxes": [
+        assert d == {"image_id": "i", "image_class": None, "class_revision": 0,
+                     "polygons": [], "boxes": [
             {"class_id": 1, "cx": 0.5, "cy": 0.5, "w": 0.25, "h": 0.25}]}
 
     def test_class_zero_is_a_class(self):

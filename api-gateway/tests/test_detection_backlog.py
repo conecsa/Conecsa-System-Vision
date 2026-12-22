@@ -81,6 +81,22 @@ class TestSnapshotHubHeartbeat:
                    environ_base={"REMOTE_ADDR": TERMINATOR_IP})
         assert stub.snapshot_requests[-1].hub_pull is True
 
+    def test_a_hub_pull_says_whether_the_clock_agrees_with_the_hub(
+            self, client, stub, trusted_proxy, monkeypatch):
+        from gateway import clock
+        hub = {"headers": {"X-Conecsa-Client-Verify": "SUCCESS"},
+               "environ_base": {"REMOTE_ADDR": TERMINATOR_IP}}
+        monkeypatch.setitem(clock._agreement, "ok", False)
+        client.get("/api/v1/detections/snapshot", **hub)
+        assert stub.snapshot_requests[-1].hub_pull is True
+        assert stub.snapshot_requests[-1].clock_synced is False
+        monkeypatch.setitem(clock._agreement, "ok", True)
+        client.get("/api/v1/detections/snapshot", **hub)
+        assert stub.snapshot_requests[-1].clock_synced is True
+        # Agreement is the hub's to claim: a local reader never relays it.
+        client.get("/api/v1/detections/snapshot")
+        assert stub.snapshot_requests[-1].clock_synced is False
+
     def test_local_pull_is_not_marked_as_hub(self, client, stub):
         # A Flow node (or any docker-network client) hits the gateway directly,
         # without the terminator's header: it must not feed the heartbeat.
@@ -100,6 +116,20 @@ class TestSnapshotHubHeartbeat:
                    headers={"X-Conecsa-Client-Verify": "SUCCESS"},
                    environ_base={"REMOTE_ADDR": "172.20.0.5"})
         assert stub.snapshot_requests[-1].hub_pull is False
+
+    def test_the_trigger_cursor_is_relayed_only_when_given(self, client, stub):
+        client.get("/api/v1/detections/snapshot")
+        assert not stub.snapshot_requests[-1].HasField("after_trigger_id")
+        client.get("/api/v1/detections/snapshot?after_trigger=0")
+        assert stub.snapshot_requests[-1].HasField("after_trigger_id")
+        client.get("/api/v1/detections/snapshot?after_trigger=41")
+        assert stub.snapshot_requests[-1].after_trigger_id == 41
+
+    def test_a_malformed_trigger_cursor_is_rejected(self, client, stub):
+        for bad in ("abc", "-1"):
+            resp = client.get(f"/api/v1/detections/snapshot?after_trigger={bad}")
+            assert resp.status_code == 400
+        assert stub.snapshot_requests == []
 
     def test_a_terminator_restart_is_picked_up_on_the_next_pull(
             self, client, stub, monkeypatch):

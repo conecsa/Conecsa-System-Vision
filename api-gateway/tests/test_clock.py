@@ -230,3 +230,56 @@ class TestSyncFromRequestHeaders:
                        {"X-Conecsa-Client-Verify": "SUCCESS"}) as ctx:
             clock.sync_from_request_headers(ctx.request.headers)
         assert fake.calls == []
+
+    def _anchors(self, monkeypatch):
+        """Count the sync anchors the audit trail is asked to note."""
+        from gateway import audit
+        noted = []
+        monkeypatch.setattr(
+            audit, "buffer",
+            lambda: type("Buf", (), {"note_clock_sync": lambda self: noted.append(1)})())
+        return noted
+
+    def test_a_clock_that_agrees_with_the_hub_notes_a_sync_anchor(self, hardware, monkeypatch):
+        hardware()
+        noted = self._anchors(monkeypatch)
+        headers = {"X-Conecsa-Client-Verify": "SUCCESS", clock.HUB_TIME_HEADER: _stamp(1)}
+        with self._ctx(self.TERMINATOR_IP, headers) as ctx:
+            clock.sync_from_request_headers(ctx.request.headers)
+        assert noted == [1]
+
+    def test_agreement_follows_the_last_verified_stamp(self, hardware, monkeypatch):
+        hardware()
+        self._anchors(monkeypatch)
+        monkeypatch.setitem(clock._agreement, "ok", False)
+
+        def stamped(peer, offset):
+            headers = {"X-Conecsa-Client-Verify": "SUCCESS",
+                       clock.HUB_TIME_HEADER: _stamp(offset)}
+            with self._ctx(peer, headers) as ctx:
+                clock.sync_from_request_headers(ctx.request.headers)
+            return clock.hub_clock_agreed()
+
+        assert stamped("172.20.0.5", 1) is False, "an unverified stamp proves nothing"
+        assert stamped(self.TERMINATOR_IP, 1) is True
+        # A later stamp the clock does not match (a step refused or
+        # rate-limited) withdraws it.
+        assert stamped(self.TERMINATOR_IP, 7200) is False
+
+    def test_a_clock_still_off_notes_no_anchor(self, hardware, monkeypatch):
+        # The agent "accepted" the step but this process's clock did not move
+        # (as when a step is refused or rate-limited): no anchor may be taken.
+        hardware()
+        noted = self._anchors(monkeypatch)
+        headers = {"X-Conecsa-Client-Verify": "SUCCESS", clock.HUB_TIME_HEADER: _stamp(7200)}
+        with self._ctx(self.TERMINATOR_IP, headers) as ctx:
+            clock.sync_from_request_headers(ctx.request.headers)
+        assert noted == []
+
+    def test_an_unverified_request_notes_no_anchor(self, hardware, monkeypatch):
+        hardware()
+        noted = self._anchors(monkeypatch)
+        headers = {"X-Conecsa-Client-Verify": "SUCCESS", clock.HUB_TIME_HEADER: _stamp(1)}
+        with self._ctx("172.20.0.5", headers) as ctx:
+            clock.sync_from_request_headers(ctx.request.headers)
+        assert noted == []

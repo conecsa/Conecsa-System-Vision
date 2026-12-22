@@ -44,7 +44,7 @@ pub(super) fn spawn_initial_loads(st: EditorState, i18n: I18n, alive: Arc<Atomic
         let ds = st.dataset_id.get_value();
         match api::get_training_classes(&ds).await {
             Ok(r) => {
-                let _ = st.classes.list.try_set(r.classes);
+                actions::sync_classes(st, r);
             }
             Err(e) => st
                 .notices

@@ -80,7 +80,7 @@ pub use wasm32::services::training::{
     unload_label_model, upload_dataset_zip, upload_training_image, DatasetSummary, EpochMetrics,
     LabelBox,
     LabelClassSuggestion, LabelDetectResponse, LabelModelStatusResponse, LabelPolygon,
-    LabelsResponse, SamStatusResponse, TrainingDatasetInfo, TrainingImageInfo, TrainingJobStatus,
+    ClassesResponse, LabelsResponse, SamStatusResponse, TrainingDatasetInfo, TrainingImageInfo, TrainingJobStatus,
 };
 
 #[cfg(test)]

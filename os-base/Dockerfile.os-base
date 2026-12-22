@@ -99,6 +99,14 @@ ENV PYTHONUNBUFFERED=1
 ENV TENSORRT_WHEEL_URL=https://github.com/Shattered217/Jetson-Orin-Nano-Wheels/releases/download/6.2.1rc1/tensorrt-10.3.0-cp310-none-linux_aarch64.whl
 ENV TENSORRT_WHEEL_SHA256=d1560f3172f984d03f0344b9863a192c1b953b19c4ecca741951f43d1921434f
 
+# onnx and ml_dtypes are pinned, and imported at the end of the install below:
+# numpy is forced back to 1.26.4 for pycuda/tensorrt, and both packages moved
+# to NumPy-2-only builds (ml_dtypes 0.6+ declares numpy>=2; onnx only asks for
+# ml_dtypes>=0.5.4). Left open, a rebuild picked those up and every .pt→.onnx
+# conversion failed at `import onnx` ("compiled against NumPy C-API version
+# 0x12", surfacing as "__import__ returned a result with an exception set").
+# onnx matches scripts/init.sh and Dockerfile.os-base.dev.
+#
 # The Jetson package index, passed explicitly to the installs that need it.
 ENV JETSON_PIP_INDEX=https://pypi.jetson-ai-lab.io/jp6/cu126
 
@@ -116,7 +124,10 @@ ENV JETSON_PIP_INDEX=https://pypi.jetson-ai-lab.io/jp6/cu126
 # The Jetson torch additionally needs libcudss at runtime; the pip wheel is
 # installed --no-deps (its cu12.9 cublas/nvrtc dependencies would shadow the
 # CUDA 12.6 stack and break cublasCreate) and the lib is symlinked onto the
-# default loader path.
+# default loader path. libtorch_cuda.so links `libcudss.so.0`, the soname of
+# the 0.x series only: cuDSS 1.0 ships `libcudss.so.1`, so the wheel is held
+# below 1 and the build fails here — not at the first training job — if the
+# library torch asks for is not on the loader path.
 COPY os-base/requirements-common.txt /app/
 RUN pip install --no-cache-dir --root-user-action=ignore \
         --extra-index-url "${JETSON_PIP_INDEX}" \
@@ -125,9 +136,10 @@ RUN pip install --no-cache-dir --root-user-action=ignore \
         --index-url "${JETSON_PIP_INDEX}" \
         torch==2.11.0 torchvision==0.26.0 && \
     pip install --no-cache-dir --no-deps --root-user-action=ignore \
-        nvidia-cudss-cu12 && \
+        "nvidia-cudss-cu12<1" && \
     ln -s /usr/local/lib/python3.10/dist-packages/nvidia/cu12/lib/libcudss*.so.0 \
         /usr/lib/aarch64-linux-gnu/ && \
+    test -e /usr/lib/aarch64-linux-gnu/libcudss.so.0 && \
     curl -fsSL -o "/tmp/$(basename ${TENSORRT_WHEEL_URL})" "${TENSORRT_WHEEL_URL}" && \
     echo "${TENSORRT_WHEEL_SHA256}  /tmp/$(basename ${TENSORRT_WHEEL_URL})" | sha256sum -c - && \
     pip install --no-cache-dir --no-deps --root-user-action=ignore \
@@ -136,11 +148,12 @@ RUN pip install --no-cache-dir --root-user-action=ignore \
     rm "/tmp/$(basename ${TENSORRT_WHEEL_URL})" && \
     pip install --no-cache-dir --root-user-action=ignore \
         --extra-index-url "${JETSON_PIP_INDEX}" \
-        pycuda==2024.1 "onnx>=1.21.0" && \
+        pycuda==2024.1 onnx==1.22.0 ml_dtypes==0.5.4 && \
     pip install --no-cache-dir --no-deps --root-user-action=ignore \
         onnxslim==0.1.96 colorama==0.4.6 && \
     pip install --no-cache-dir --force-reinstall --root-user-action=ignore \
-        numpy==1.26.4
+        numpy==1.26.4 && \
+    python3 -c "import numpy, ml_dtypes, onnx, onnxslim; print('onnx', onnx.__version__, 'ml_dtypes', ml_dtypes.__version__, 'numpy', numpy.__version__)"
 
 # onnxslim is baked in (--no-deps: onnx/sympy/packaging/ml_dtypes are already
 # present) so ultralytics' ONNX export (simplify=True) never needs its

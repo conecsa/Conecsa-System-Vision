@@ -429,11 +429,11 @@ def _fragment_matches(boxes: np.ndarray, class_arr: np.ndarray, tile_arr: np.nda
     threshold), evaluated once per tile pair on arrays. A box touches the
     overlap when it intersects it with positive area; band IoS clips both
     boxes to the overlap and divides their intersection by the smaller
-    clipped area (0 when that area is 0).
+    clipped area (0 when that area is 0). Only the boxes at an overlap are
+    compared: a crowded frame has thousands, few of them there.
     """
     n = boxes.shape[0]
     match = np.zeros((n, n), dtype=bool)
-    ious = iou_matrix(boxes, boxes)
     for ta in range(len(tiles)):
         for tb in range(ta + 1, len(tiles)):
             band = tile_overlap(tiles[ta], tiles[tb])
@@ -458,7 +458,7 @@ def _fragment_matches(boxes: np.ndarray, class_arr: np.ndarray, tile_arr: np.nda
             smaller = np.minimum(area_a, area_b)
             ios = np.divide(inter, smaller, out=np.zeros_like(inter), where=smaller > 0)
             pair = ((class_arr[ia][:, None] == class_arr[ib][None, :])
-                    & ((ious[np.ix_(ia, ib)] >= iou_threshold) | (ios >= ios_threshold)))
+                    & ((iou_matrix(boxes[ia], boxes[ib]) >= iou_threshold) | (ios >= ios_threshold)))
             match[np.ix_(ia, ib)] = pair
             match[np.ix_(ib, ia)] = pair.T
     return match

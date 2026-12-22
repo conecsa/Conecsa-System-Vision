@@ -11,7 +11,7 @@
  */
 module.exports = function (RED) {
   "use strict";
-  const { request, subscribeSSE } = require("../../lib/http-client");
+  const { request, subscribeShared } = require("../../lib/http-client");
   const { initNode } = require("../../lib/node-base");
 
   function GpioNode(config) {
@@ -62,7 +62,7 @@ module.exports = function (RED) {
     // Live-update the badge whenever GPIO state changes on any client. The
     // gateway publishes `gpio_changed` events (keys: ["gpio"]) for both the
     // trigger toggle and per-pin writes; ignore our own writes (handled below).
-    const eventStream = subscribeSSE(node.target, "/api/v1/events/stream", {
+    const eventStream = subscribeShared(node.target, "/api/v1/events/stream", {
       onEvent: (event) => {
         const keys = Array.isArray(event.keys) ? event.keys : [];
         const relevant =

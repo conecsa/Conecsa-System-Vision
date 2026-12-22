@@ -5,10 +5,13 @@
 """SSE controllers: the stats stream and the unified invalidation-event stream."""
 import json
 
-from flask import Response, request
+from flask import request
 
 from ..events import event_service
+from ..stream_slots import stream_response
 from . import api_bp
+
+_SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
 
 
 @api_bp.route('/api/v1/stats/stream', methods=['GET'])
@@ -30,10 +33,7 @@ def stream_stats():
             else:
                 yield ": keepalive\n\n"
 
-    resp = Response(generate(), mimetype="text/event-stream")
-    resp.headers["Cache-Control"] = "no-cache"
-    resp.headers["X-Accel-Buffering"] = "no"
-    return resp
+    return stream_response(generate, "text/event-stream", _SSE_HEADERS)
 
 
 @api_bp.route('/api/v1/events/stream', methods=['GET'])
@@ -67,7 +67,4 @@ def stream_events():
             if stats is not None:
                 yield f"data: {json.dumps(_stats_envelope(stats_version, stats))}\n\n"
 
-    resp = Response(generate(), mimetype="text/event-stream")
-    resp.headers["Cache-Control"] = "no-cache"
-    resp.headers["X-Accel-Buffering"] = "no"
-    return resp
+    return stream_response(generate, "text/event-stream", _SSE_HEADERS)

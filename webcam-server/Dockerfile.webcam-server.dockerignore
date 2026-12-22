@@ -5,7 +5,6 @@
 # Per-Dockerfile ignore (BuildKit) for Dockerfile.webcam-server — takes
 # precedence over the root .dockerignore. Allowlist: only what the build COPYs.
 *
-!Cargo.lock
 !webcam-server/
 !webcam-server/**
 !proto/

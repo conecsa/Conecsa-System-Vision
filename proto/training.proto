@@ -169,6 +169,10 @@ message Labels {
   // The whole-image class of a `classify` dataset (index into its classes);
   // unset when the image has no class.
   optional uint32 image_class = 5;
+  // The class revision the ids belong to (how many `ClassList.removed` there
+  // were). A save made at an older revision is moved to the current numbering
+  // by the rule of RemoveClass; without it the ids are taken as current.
+  optional uint32 class_revision = 6;
 }
 
 // ── Pre-labeled image ingest (hub detection records → dataset) ───────────────
@@ -225,12 +229,26 @@ message ClassEdit {
   uint32 index = 1;
   string name = 2;
   string dataset_id = 3;
+  // The class revision `index` belongs to (see Labels.class_revision); without
+  // it the index is taken as current.
+  optional uint32 class_revision = 4;
 }
 message ClassIndex {
   uint32 index = 1;
   string dataset_id = 2;
+  // The class the caller means to remove. Removing a class renumbers the ones
+  // after it, so a retry after a lost answer would name the next class; when
+  // set, the removal is refused unless this is still the class at `index`.
+  // Empty means no check.
+  string expected_name = 3;
 }
-message ClassList { repeated string classes = 1; }
+message ClassList {
+  repeated string classes = 1;
+  // The index of every class removed from the dataset so far, in order. A
+  // client that holds ids of an older list (it knew the first N of them) brings
+  // them to this one through the rest.
+  repeated uint32 removed = 2;
+}
 
 // ── SAM-assisted labeling ─────────────────────────────────────────────────────
 
@@ -270,7 +288,7 @@ message TrainRequest {
   uint32 epochs = 2;                // 0 → default (50)
   uint32 batch = 3;                 // 0 → default (env TRAIN_BATCH)
   string dataset_id = 4;            // dataset to train on (mandatory)
-  uint32 patience = 5;              // early-stop after N epochs w/o improvement
+  uint32 patience = 5;              // early-stop after N epochs w/o improvement; 0 = TRAIN_DEFAULT_PATIENCE
                                     // (0 → default 50)
   string initial_weights_id = 6;    // start from a stashed checkpoint (UploadWeights)
                                     // instead of the baked-in base weights
@@ -319,10 +337,12 @@ message TrainingJob {
 // ferries weights as opaque .pt blobs. Blobs are stashed under
 // {DATA_DIR}/weights/{weights_id}.pt and pruned after a TTL.
 
-// Deterministic IID shard of a dataset: images are shuffled with `seed` and
-// assigned round-robin, so the N shards (same seed) are disjoint, cover the
-// full dataset and differ in size by at most one image. The exported ZIP has
-// the same YOLO layout as ExportDataset, always carrying the full class
+// Deterministic IID shard of a dataset. Photos are dealt with all their copies
+// so that each shard passes the training gate on its own (minimum images,
+// enough different labeled images to train and validate); the export is
+// refused with FAILED_PRECONDITION when the dataset does not allow it. The N
+// shards of one seed are disjoint, cover the full dataset and are as even in
+// images as whole photos allow. The exported ZIP has the same YOLO layout as ExportDataset, always carrying the full class
 // list so per-shard checkpoints stay averageable.
 message ShardExportRequest {
   string dataset_id = 1;
@@ -422,6 +442,9 @@ service TrainingControl {
 
   // Federated training (hub-orchestrated FedAvg)
   rpc ExportDatasetShard(ShardExportRequest) returns (stream DatasetExportChunk);
+  // Whether that many shards can be exported, with any seed (`shard_index` and
+  // `seed` are ignored): `success` false with the reason in `message` if not.
+  rpc CheckDatasetShards(ShardExportRequest) returns (Result);
   rpc UploadWeights(stream WeightsChunk) returns (WeightsUploadResult);
   rpc DownloadWeights(WeightsId) returns (stream WeightsDownloadChunk);
   rpc AverageWeights(AverageRequest) returns (AverageResult);

@@ -232,7 +232,8 @@ class Application:
         )
 
         # GPIO trigger gate (SHM channel from the `os-base` hardware agent)
-        self.gpio_service = GPIOService()
+        self.gpio_service = GPIOService(self.event_service,
+                                        self.detection_service.triggers)
 
         # Shared decode∥infer∥encode pipeline — the single producer of the
         # processed stream (the api-gateway fans it out to HTTP clients).

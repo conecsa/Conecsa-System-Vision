@@ -9,7 +9,7 @@ The inference pipeline produces ONE encoded JPEG per processed camera frame
 fans it out to MJPEG clients without the frames crossing gRPC. Single producer
 (the encode stage), many readers (the gateway's processed feed), latest-wins.
 
-Mirrors the camera ring's seqlock protocol (header version 3; the processed
+Mirrors the camera ring's seqlock protocol (header version 4; the processed
 layout is unchanged since version 2, the number moves with the camera ring so
 one deploy carries both): ``write_seq``
 is an odd/even generation counter — the writer bumps it odd, writes the
@@ -17,15 +17,22 @@ inactive slot and its metadata, then bumps it even; readers copy under an
 even seq and accept only when a re-read shows it unchanged, retrying a torn
 copy. Both ends are Python, so the header is our own (little-endian); the
 memory-order contract is aligned accesses plus the double-read validation —
-never remove the re-check. The segment lives in ``/dev/shm`` and is shared
+never remove the re-check.
+
+Viewers hold the sequence of the last frame they got, so it must never go
+back. A restarted producer continues the counter of the segment it finds and
+replaces a segment it cannot reuse (another slot size or version) with a new
+file; a reader notices the new file and offsets its counter past everything
+handed out before. The segment lives in ``/dev/shm`` and is shared
 across containers via the same ``ipc:`` namespace as the camera ring.
 """
 import logging
 import mmap
 import os
 import struct
+import threading
 import time
-from typing import Optional, Tuple
+from typing import NamedTuple, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -49,9 +56,9 @@ def _default_slot_bytes() -> int:
 SLOTS = 2
 MAGIC = 0xC04E5A02
 # Version 2 = the seqlock publication protocol (see the module docstring). The
-# layout is unchanged since, but the version moves with the camera ring (3) so
+# layout is unchanged since, but the version moves with the camera ring (4) so
 # one deploy carries both.
-VERSION = 3
+VERSION = 4
 HEADER_SIZE = 64
 
 # Torn reads are rare (the writer's window is one slice assignment); a few
@@ -78,21 +85,62 @@ class ProcessedFrameWriter:
     def __init__(self, shm_name: Optional[str] = None, slot_bytes: Optional[int] = None):
         self._name = shm_name or _default_name()
         self._slot_bytes = slot_bytes or _default_slot_bytes()
+        path = _path(self._name)
+        reused = self._reuse(path)
+        self._mm = reused if reused is not None else self._create(path)
+        # Continue the counter; a window left open by a crash (odd) is closed.
+        # The frame of the previous run is not served as if it were new.
+        seq = struct.unpack_from("<Q", self._mm, _OFF_WRITE_SEQ)[0]
+        self._seq = seq + (seq & 1)
+        struct.pack_into("<I", self._mm, _OFF_FRAME_SIZE, 0)
+        struct.pack_into("<Q", self._mm, _OFF_WRITE_SEQ, self._seq)
+        self._warned = False
+        logger.info("[ProcessedSHM] %s %s (%d slots x %d bytes)",
+                    "reusing" if reused is not None else "created",
+                    path, SLOTS, self._slot_bytes)
+
+    def _reuse(self, path: str) -> Optional[mmap.mmap]:
+        """Map the segment a previous producer left, or ``None`` when there is
+        none with exactly this layout."""
         total = HEADER_SIZE + SLOTS * self._slot_bytes
-        fd = os.open(_path(self._name), os.O_CREAT | os.O_RDWR, 0o660)
         try:
-            os.ftruncate(fd, total)
-            self._mm = mmap.mmap(fd, total)
+            fd = os.open(path, os.O_RDWR)
+        except FileNotFoundError:
+            return None
+        try:
+            if os.fstat(fd).st_size != total:
+                return None
+            mm = mmap.mmap(fd, total)
         finally:
             os.close(fd)
-        struct.pack_into("<III", self._mm, _OFF_MAGIC, MAGIC, VERSION, self._slot_bytes)
-        struct.pack_into("<I", self._mm, _OFF_ACTIVE_SLOT, 0)
-        struct.pack_into("<I", self._mm, _OFF_FRAME_SIZE, 0)
-        struct.pack_into("<Q", self._mm, _OFF_WRITE_SEQ, 0)
-        self._seq = 0
-        self._warned = False
-        logger.info("[ProcessedSHM] created %s (%d slots x %d bytes)",
-                    _path(self._name), SLOTS, self._slot_bytes)
+        header = struct.unpack_from("<III", mm, _OFF_MAGIC)
+        active = struct.unpack_from("<I", mm, _OFF_ACTIVE_SLOT)[0]
+        if header != (MAGIC, VERSION, self._slot_bytes) or active >= SLOTS:
+            mm.close()
+            return None
+        return mm
+
+    def _create(self, path: str) -> mmap.mmap:
+        """Create the segment as a new file.
+
+        Never resized in place: a reader still maps the old one, and touching
+        pages cut off a mapping kills the process.
+        """
+        total = HEADER_SIZE + SLOTS * self._slot_bytes
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o660)
+        try:
+            os.ftruncate(fd, total)
+            mm = mmap.mmap(fd, total)
+        finally:
+            os.close(fd)
+        # The magic last: readers skip a header without it.
+        struct.pack_into("<II", mm, _OFF_VERSION, VERSION, self._slot_bytes)
+        struct.pack_into("<I", mm, _OFF_MAGIC, MAGIC)
+        return mm
 
     def publish(self, jpg: bytes) -> None:
         """Publish the latest JPEG. Best-effort: never raises into the hot path."""
@@ -125,70 +173,118 @@ class ProcessedFrameWriter:
             pass
 
 
+class _Mapping(NamedTuple):
+    """One mapped segment and what turns its counter into handed-out seqs."""
+
+    mm: mmap.mmap
+    slot_bytes: int
+    identity: Tuple[int, int]
+    seq_offset: int
+
+
 class ProcessedFrameReader:
-    """Multi-consumer reader (the gateway processed-feed fan-out)."""
+    """Multi-consumer reader (the gateway processed-feed fan-out).
+
+    One instance serves every viewer thread: the mapping is swapped as a whole
+    under a lock and each read works on the one it started with.
+    """
 
     def __init__(self, shm_name: Optional[str] = None):
         self._name = shm_name or _default_name()
-        self._mm: Optional[mmap.mmap] = None
-        self._slot_bytes = _default_slot_bytes()
-        self._open()
+        self._lock = threading.Lock()
+        self._map: Optional[_Mapping] = None
+        # Offset of the next mapping, past every seq handed out so far.
+        self._next_offset = 0
+        # The file last refused for its magic/version: logged once.
+        self._rejected: Optional[Tuple[int, int]] = None
+        self._current()
 
-    def _open(self) -> None:
-        """Map the segment read-only, validating magic/version. No-op if absent.
-
-        Lazy: the producer may not have created the segment yet, so this is
-        retried by :meth:`get_latest`.
-        """
+    def _current(self) -> Optional[_Mapping]:
+        """The live segment's mapping, (re)mapped when the producer replaced
+        the file; ``None`` while there is none."""
         path = _path(self._name)
-        if not os.path.exists(path):
-            return
+        try:
+            stat = os.stat(path)
+            identity = (stat.st_dev, stat.st_ino)
+        except OSError:
+            identity = None
+        with self._lock:
+            mapped = self._map
+            if mapped is not None and mapped.identity != identity:
+                # Not closed: another viewer may be copying from it. Its last
+                # reference frees it.
+                last = mapped.seq_offset + struct.unpack_from(
+                    "<Q", mapped.mm, _OFF_WRITE_SEQ)[0]
+                self._next_offset = last + (last & 1) + 2
+                self._map = mapped = None
+                logger.info("[ProcessedSHM] %s was replaced by the producer; remapping", path)
+            if mapped is None and identity is not None:
+                self._map = mapped = self._open(path)
+            return mapped
+
+    def _open(self, path: str) -> Optional[_Mapping]:
+        """Map the segment read-only, validating magic/version; ``None`` while
+        the producer has not finished creating it."""
         try:
             fd = os.open(path, os.O_RDONLY)
-            size = os.fstat(fd).st_size
-            mm = mmap.mmap(fd, size, prot=mmap.PROT_READ)
-            os.close(fd)
+            try:
+                stat = os.fstat(fd)
+                if stat.st_size < HEADER_SIZE:
+                    return None
+                mm = mmap.mmap(fd, stat.st_size, prot=mmap.PROT_READ)
+            finally:
+                os.close(fd)  # a mapping outlives its descriptor
             magic, version, slot_bytes = struct.unpack_from("<III", mm, _OFF_MAGIC)
+            if magic == 0:
+                mm.close()  # sized, header not written yet
+                return None
+            identity = (stat.st_dev, stat.st_ino)
             if magic != MAGIC or version != VERSION:
                 mm.close()
-                logger.warning("[ProcessedSHM] bad magic/version on %s", path)
-                return
-            self._slot_bytes = slot_bytes
-            self._mm = mm
+                if identity != self._rejected:
+                    self._rejected = identity
+                    logger.warning("[ProcessedSHM] bad magic/version on %s", path)
+                return None
+            return _Mapping(mm, slot_bytes, identity, self._next_offset)
         except Exception as exc:  # noqa: BLE001
             logger.warning("[ProcessedSHM] reader open failed: %s", exc)
+            return None
 
     def is_available(self) -> bool:
-        """True once the segment has been mapped."""
-        return self._mm is not None
+        """True while the producer's segment is mapped."""
+        return self._current() is not None
 
     def get_latest(self, last_seq: int) -> Optional[Tuple[bytes, int]]:
-        """Return ``(jpeg, seq)`` for the newest frame if ``seq > last_seq``."""
-        if self._mm is None:
-            self._open()
-            if self._mm is None:
-                return None
+        """Return ``(jpeg, seq)`` for the newest frame if ``seq > last_seq``.
+
+        ``seq`` keeps increasing across producer restarts.
+        """
+        mapped = self._current()
+        if mapped is None:
+            return None
+        mm, slot_bytes, _identity, offset = mapped
         try:
             for _ in range(_READ_RETRIES):
-                seq = struct.unpack_from("<Q", self._mm, _OFF_WRITE_SEQ)[0]
-                if seq & 1:
+                raw_seq = struct.unpack_from("<Q", mm, _OFF_WRITE_SEQ)[0]
+                if raw_seq & 1:
                     # Publication in flight.
                     time.sleep(_RETRY_PAUSE_S)
                     continue
-                if seq <= last_seq:
+                if offset + raw_seq <= last_seq:
                     return None
-                active = struct.unpack_from("<I", self._mm, _OFF_ACTIVE_SLOT)[0]
-                size = struct.unpack_from("<I", self._mm, _OFF_FRAME_SIZE)[0]
-                if active >= SLOTS or size == 0 or size > self._slot_bytes:
+                active = struct.unpack_from("<I", mm, _OFF_ACTIVE_SLOT)[0]
+                size = struct.unpack_from("<I", mm, _OFF_FRAME_SIZE)[0]
+                if size == 0:
+                    return None  # nothing published since the producer started
+                if active >= SLOTS or size > slot_bytes:
                     time.sleep(_RETRY_PAUSE_S)
                     continue
-                base = HEADER_SIZE + active * self._slot_bytes
-                jpg = bytes(self._mm[base:base + size])
-                seq_after = struct.unpack_from("<Q", self._mm, _OFF_WRITE_SEQ)[0]
-                if seq_after != seq:
+                base = HEADER_SIZE + active * slot_bytes
+                jpg = bytes(mm[base:base + size])
+                if struct.unpack_from("<Q", mm, _OFF_WRITE_SEQ)[0] != raw_seq:
                     # Torn: the writer lapped us while we copied.
                     continue
-                return jpg, seq
+                return jpg, offset + raw_seq
             return None
         except Exception as exc:  # noqa: BLE001
             logger.debug("[ProcessedSHM] read failed: %s", exc)
@@ -196,6 +292,7 @@ class ProcessedFrameReader:
 
     def close(self) -> None:
         """Unmap the segment if it was open."""
-        if self._mm is not None:
-            self._mm.close()
-            self._mm = None
+        with self._lock:
+            mapped, self._map = self._map, None
+        if mapped is not None:
+            mapped.mm.close()

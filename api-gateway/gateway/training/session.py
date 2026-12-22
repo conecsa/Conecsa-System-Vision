@@ -7,7 +7,7 @@ combined camera preview."""
 import logging
 
 import grpc
-from flask import Response, request
+from flask import request
 
 from .. import media
 from ..events import event_service
@@ -21,6 +21,7 @@ from ..gpu import (
     unload_assistants,
 )
 from ..grpc_clients import clients, inf
+from ..stream_slots import stream_response
 from . import training_bp
 from .helpers import _grpc_error, _json, _json_error
 from .orphan import tracker
@@ -143,5 +144,6 @@ def training_heartbeat():
 @training_bp.route("/api/v1/training/preview", methods=["GET"])
 def training_preview():
     """GET /api/v1/training/preview — gateway relay."""
-    return Response(media.generate_training_preview(),
-                    mimetype="multipart/x-mixed-replace; boundary=frame")
+    return stream_response(media.generate_training_preview,
+                           "multipart/x-mixed-replace; boundary=frame",
+                           empty_message=media.NO_FRAMES)

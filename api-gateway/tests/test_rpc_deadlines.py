@@ -123,3 +123,8 @@ class TestDeadlineClasses:
         interceptor = DeadlineInterceptor()
         assert interceptor.deadline_for("/x/GetStatus") == settings.GRPC_TIMEOUT
         assert interceptor.deadline_for("/x/SelectModel") == settings.GRPC_LONG_TIMEOUT
+
+    def test_removing_a_class_gets_the_long_deadline(self):
+        # It rewrites every label file of the dataset.
+        interceptor = DeadlineInterceptor(default_s=7.0, long_s=70.0)
+        assert interceptor.deadline_for("/conecsa.TrainingControl/RemoveClass") == 70.0

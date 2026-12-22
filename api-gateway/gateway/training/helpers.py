@@ -9,6 +9,7 @@ The response/error primitives live in ``gateway.helpers``; this module keeps
 only the training-specific serializers and a service-tagged error wrapper.
 """
 import json
+from typing import Optional
 
 import grpc
 from flask import Response
@@ -206,7 +207,23 @@ def _labels_dict(labels) -> dict:
         ],
         # Presence, not the value: class 0 is a real class.
         "image_class": labels.image_class if labels.HasField("image_class") else None,
+        "class_revision": labels.class_revision,
     }
+
+
+def _classes_dict(classes) -> dict:
+    """Serialize a ClassList: the names, and the removals behind their ids."""
+    return {"classes": list(classes.classes), "removed": list(classes.removed)}
+
+
+def _class_revision(body) -> Optional[int]:
+    """The optional ``class_revision`` of a request body; ``ValueError`` when it
+    is not one."""
+    revision = body.get("class_revision")
+    if revision is not None and (isinstance(revision, bool) or not isinstance(revision, int)
+                                 or not 0 <= revision < 1 << 32):
+        raise ValueError("'class_revision' must be a non-negative integer")
+    return revision
 
 
 def _labels_message(dataset_id: str, image_id: str, body) -> "trn.Labels":
@@ -216,7 +233,8 @@ def _labels_message(dataset_id: str, image_id: str, body) -> "trn.Labels":
     ``polygons`` (a list of ``{class_id, instance, points: [[x, y], …]}``
     rings, segment datasets) or ``image_class`` (a class index, or null for
     none, classify datasets). Which kind the dataset accepts is the
-    training-service's check (against the dataset's task). Raises
+    training-service's check (against the dataset's task). An optional
+    ``class_revision`` tells which class numbering the ids belong to. Raises
     ``ValueError`` with a client-facing message.
     """
     if not isinstance(body, dict) or not any(
@@ -253,4 +271,7 @@ def _labels_message(dataset_id: str, image_id: str, body) -> "trn.Labels":
             raise ValueError("Malformed polygon entry") from None
     if image_class is not None:
         msg.image_class = image_class
+    revision = _class_revision(body)
+    if revision is not None:
+        msg.class_revision = revision
     return msg

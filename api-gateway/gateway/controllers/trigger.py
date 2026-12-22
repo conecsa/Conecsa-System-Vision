@@ -25,11 +25,14 @@ def get_trigger_status():
 def enable_trigger():
     """POST /api/v1/trigger/enable — gateway relay."""
     try:
-        clients.detection.EnableTrigger(inf.Empty())
+        r = clients.detection.EnableTrigger(inf.Empty())
     except grpc.RpcError as exc:
         return _grpc_error(exc)
-    resp = _json({"success": True, "trigger_enabled": True})
-    return _publish_if_success(resp, "trigger_changed", ["trigger"], data={"trigger_enabled": True})
+    # Every enable opens a trigger; its id names the entry this request will
+    # get in the snapshot's ``trigger_results``.
+    data = {"trigger_enabled": True, "trigger_id": int(r.trigger_id)}
+    resp = _json({"success": True, **data})
+    return _publish_if_success(resp, "trigger_changed", ["trigger"], data=data)
 
 
 @api_bp.route('/api/v1/trigger/disable', methods=['POST'])

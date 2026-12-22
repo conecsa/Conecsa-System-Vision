@@ -365,9 +365,23 @@ class TrainingControlServicer(pb_grpc.TrainingControlServicer):
                     if not chunk:
                         break
                     yield pb.DatasetExportChunk(chunk=chunk)
+        except DatasetError as exc:
+            # No partition gives every shard what its training gate asks for.
+            context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
+            context.set_details(str(exc))
         finally:
             if os.path.exists(zip_path):
                 os.remove(zip_path)
+
+    def CheckDatasetShards(self, request, context):
+        """RPC: whether a dataset splits into shards that can each be trained on."""
+        if not 2 <= request.num_shards <= 16:
+            return pb.Result(success=False, message="num_shards must be 2..16")
+        try:
+            self._ds(request.dataset_id).check_shards(int(request.num_shards))
+            return pb.Result(success=True, message="The dataset can be split")
+        except DatasetError as exc:
+            return pb.Result(success=False, message=str(exc))
 
     def UploadWeights(self, request_iterator, context):
         """RPC: upload weights."""
@@ -659,9 +673,7 @@ class TrainingControlServicer(pb_grpc.TrainingControlServicer):
         """RPC: an image's labels (boxes, polygon rings, or a classification image's class)."""
         try:
             dataset = self._ds(request.dataset_id)
-            boxes = dataset.get_labels(request.image_id)
-            polygons = dataset.get_polygons(request.image_id)
-            image_class = dataset.get_image_class(request.image_id)
+            boxes, polygons, image_class, revision = dataset.read_labels(request.image_id)
         except DatasetError as exc:
             context.set_code(grpc.StatusCode.NOT_FOUND)
             context.set_details(str(exc))
@@ -669,6 +681,7 @@ class TrainingControlServicer(pb_grpc.TrainingControlServicer):
         labels = pb.Labels(
             image_id=request.image_id,
             dataset_id=request.dataset_id,
+            class_revision=revision,
             boxes=[pb.Box(class_id=b.class_id, cx=b.cx, cy=b.cy, w=b.w, h=b.h)
                    for b in boxes],
             polygons=[pb.Polygon(class_id=p.class_id, instance=p.instance,
@@ -689,6 +702,8 @@ class TrainingControlServicer(pb_grpc.TrainingControlServicer):
                              else None),
                 polygons=[Polygon(p.class_id, points_to_pairs(p.points), p.instance)
                           for p in request.polygons],
+                revision=(request.class_revision if request.HasField("class_revision")
+                          else None),
             )
             return pb.Result(success=True, message="Labels saved")
         except DatasetError as exc:
@@ -700,12 +715,13 @@ class TrainingControlServicer(pb_grpc.TrainingControlServicer):
         """Run a classes mutation *fn* and return the dataset's class list."""
         try:
             dataset = self._ds(dataset_id)
-            classes = fn(dataset)
+            fn(dataset)
+            classes, removed = dataset.class_list()
             self._app.event_service.publish(
                 "dataset_changed", keys=["dataset"],
                 data={"dataset_id": dataset_id, "classes": classes},
             )
-            return pb.ClassList(classes=classes)
+            return pb.ClassList(classes=classes, removed=removed)
         except DatasetError as exc:
             context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
             context.set_details(str(exc))
@@ -714,12 +730,12 @@ class TrainingControlServicer(pb_grpc.TrainingControlServicer):
     def GetClasses(self, request, context):
         """RPC: get classes."""
         try:
-            classes = self._ds(request.dataset_id).get_classes()
+            classes, removed = self._ds(request.dataset_id).class_list()
         except DatasetError as exc:
             context.set_code(grpc.StatusCode.NOT_FOUND)
             context.set_details(str(exc))
             return pb.ClassList()
-        return pb.ClassList(classes=classes)
+        return pb.ClassList(classes=classes, removed=removed)
 
     def AddClass(self, request, context):
         """RPC: add class."""
@@ -731,13 +747,17 @@ class TrainingControlServicer(pb_grpc.TrainingControlServicer):
         """RPC: rename class."""
         return self._classes_result(
             context, request.dataset_id,
-            lambda ds: ds.rename_class(request.index, request.name),
+            lambda ds: ds.rename_class(
+                request.index, request.name,
+                revision=(request.class_revision if request.HasField("class_revision")
+                          else None)),
         )
 
     def RemoveClass(self, request, context):
         """RPC: remove class."""
         return self._classes_result(
-            context, request.dataset_id, lambda ds: ds.remove_class(request.index)
+            context, request.dataset_id,
+            lambda ds: ds.remove_class(request.index, request.expected_name),
         )
 
     # ── SAM ───────────────────────────────────────────────────────────────────
@@ -829,9 +849,12 @@ class TrainingControlServicer(pb_grpc.TrainingControlServicer):
 
     def CancelTraining(self, request, context):
         """RPC: cancel training."""
-        ok = self._app.training_service.cancel()
-        return pb.Result(success=ok,
-                         message="Cancel requested" if ok else "No training job running")
+        service = self._app.training_service
+        if service.cancel():
+            return pb.Result(success=True, message="Cancel requested")
+        return pb.Result(success=False, message=(
+            "The training is already finishing and can no longer be canceled"
+            if service.is_active() else "No training job running"))
 
     def FinishTraining(self, request, context):
         """RPC: finish training."""

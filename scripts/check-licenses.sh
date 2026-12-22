@@ -16,7 +16,7 @@
 #    on the closed hub (it is their dependency, not the other way round).
 #
 # The REUSE check is skipped with a warning when `reuse` is not installed
-# (requirements-dev.txt pins it; CI installs it). Set REUSE to override the binary.
+# (requirements-dev.txt pins it; CI installs it, and there its absence fails). Set REUSE to override the binary.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -41,6 +41,7 @@ if [ -n "$REUSE" ]; then
     fi
 else
     echo "check-licenses: reuse not installed, skipping the REUSE check (pip install -r requirements-dev.txt)" >&2
+    if [ -n "${CI:-}" ]; then status=1; fi
 fi
 
 APACHE_PYTHON=(os-base/conecsa_shm os-base/conecsa_common scripts docs)

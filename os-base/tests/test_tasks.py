@@ -6,6 +6,7 @@
 import pytest
 from conecsa_common.tasks import (
     UNKNOWN_FACE,
+    class_name_of,
     is_reserved_face_name,
     is_safe_class_name,
     is_task,
@@ -47,3 +48,16 @@ def test_people_compare_without_case_or_colour():
 ])
 def test_safe_class_names(name, ok):
     assert is_safe_class_name(name) is ok
+
+
+@pytest.mark.parametrize("entry, name", [
+    ("Cap", "Cap"),
+    ("Cap #12abef", "Cap"),
+    (" Cap  #FFF ", "Cap"),
+    ("item #3", "item #3"),          # not a colour: part of the name
+    ("item #12abe", "item #12abe"),
+    ("Cap#12abef", "Cap#12abef"),    # no space: part of the name
+    ("#12abef", "#12abef"),          # a colour alone is a name
+])
+def test_a_class_name_leaves_out_only_a_trailing_colour(entry, name):
+    assert class_name_of(entry) == name
