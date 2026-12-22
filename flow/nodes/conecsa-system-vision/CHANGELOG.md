@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.0 — 2026-12-22
 
 - **system-status**: interval readings stop with the node. The first reading
   and a request still out are cancelled when the node is removed or redeployed,

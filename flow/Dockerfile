@@ -3,9 +3,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 # Custom Node-RED image with Conecsa nodes pre-installed.
-# Pinned by digest (what :latest resolved to on 2026-08-19) so a registry-side
+# Pinned by digest (the 5.0.12 tag on 2026-12-22) so a registry-side
 # retag can never change what ships; bump deliberately by updating the digest.
-FROM nodered/node-red@sha256:10f40d0a83e7e5852b13d4d472b2006b05b1cca6d55e2f29a55a12c25a630cb6
+FROM nodered/node-red@sha256:00fffe22270e5d7428240f1ba249dcb5ef7559e2744ffe0878d6d5eb94d032c8
 
 # Install theme collection (pinned; no floating latest)
 RUN npm install --prefix /usr/src/node-red @node-red-contrib-themes/theme-collection@5.0.1
